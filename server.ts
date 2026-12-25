@@ -56,7 +56,7 @@ import {
   validateWalletTopupAmount,
   verifyRazorpaySignature,
 } from './server/payments.ts';
-import type { PaymentMethod } from './server/types.ts';
+import type { Order, PaymentMethod } from './server/types.ts';
 
 function readCliFlag(flag: string): string | undefined {
   const args = process.argv.slice(2);
@@ -250,7 +250,26 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
         else dishesByRest.set(d.restaurant_id, [d]);
       }
 
-      const results = [];
+      const results: Array<{
+        id: string;
+        name: string;
+        city: string;
+        cuisine: string;
+        description: string;
+        rating: number;
+        open_hours: string;
+        is_open: boolean;
+        price_band: number;
+        distance_km: number;
+        eta_minutes: number;
+        min_price: number;
+        cost_for_two: number;
+        has_veg: boolean;
+        has_jain: boolean;
+        safe_dish_count: number;
+        dish_match_count: number;
+        sample_match: string | null;
+      }> = [];
       for (const r of restaurants) {
         if (cityParam && r.city.toLowerCase() !== cityParam.toLowerCase()) continue;
         if (openOnly && !r.is_open) continue;
@@ -1352,7 +1371,7 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
   app.get('/api/orders', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const orders = await repo.listOrders(req.authUser!.id);
-      const updated = [];
+      const updated: Order[] = [];
       for (const o of orders) {
         const refreshed = await refreshOrderStatus(repo, req.authUser!.id, o.id);
         if (refreshed) updated.push(refreshed.order);
