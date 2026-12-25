@@ -1,0 +1,6 @@
+{
+  "name": "Twiggy Genie",
+  "description": "Order food from any AI assistant, over MCP. Full-stack commerce API, stateless Streamable HTTP MCP server, code-enforced safety guardrails, and streaming Genie ordering workspace.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
