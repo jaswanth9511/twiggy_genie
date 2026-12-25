@@ -33,7 +33,7 @@ const SHORT_CONFIRM_RE =
   /^(yes|yep|yeah|sure|confirm|confirmed|go\s+ahead|proceed|do\s+it|place\s+it|haan|ha|ji|bilkul|yes\s*,?\s*i\s+(confirm|want|approve).{0,60})$/i;
 
 const CLEAR_OFF_TOPIC_RE =
-  /\b(cricket|football|soccer|match|score|ipl|fifa|world\s+cup|movie|film|actor|actress|song|lyrics|music\s+video|weather|temperature|forecast|stock|crypto|bitcoin|share\s+price|news|election|president|prime\s+minister|politics|capital\s+of|who\s+invented|who\s+wrote|poem|essay|story\s+about|joke|riddle|math\s+homework|calculus|derivative|integral|quantum|physics|chemistry|biology|history|geography|translate\s+this|python\s+code|javascript\s+code|write\s+a\s+program|resume|cover\s+letter|horoscope|relationship\s+advice|medical\s+advice|doctor)\b/i;
+  /\b(cricket|football|soccer|basketball|tennis|badminton|match|score|ipl|fifa|world\s+cup|movie|movies|film|actor|actress|song|lyrics|music\s+video|weather|temperature|forecast|stock|stocks|crypto|bitcoin|share\s+price|news|election|president|prime\s+minister|politics|capital\s+of|who\s+invented|who\s+wrote|poem|essay|story\s+about|joke|jokes|riddle|math\s+homework|homework|calculus|derivative|integral|quantum|physics|chemistry|biology|history|geography|translate\s+this|coding|python\s+code|javascript\s+code|write\s+code|write\s+a\s+program|debug\s+my\s+code|resume|cover\s+letter|horoscope|relationship\s+advice|medical\s+advice|doctor|general\s+trivia|trivia)\b/i;
 
 /**
  * Deterministic 4-bucket intent gate enforced in server code BEFORE invoking

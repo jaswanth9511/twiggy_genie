@@ -111,7 +111,7 @@ export async function buildCartSummary(
   user: User,
   options: BuildCartOptions = {}
 ): Promise<CartSummary> {
-  const rows = await repo.getCartItems(user.id);
+  const rows = await repo.getCartItemsJoined(user.id);
   const items: EnrichedCartItem[] = [];
   const allIssues: string[] = [];
   const restaurantSet = new Set<string>();
@@ -120,10 +120,7 @@ export async function buildCartSummary(
   const coords = options.refCoords ?? { lat: user.lat, lng: user.lng };
 
   for (const row of rows) {
-    const dish = await repo.getDishById(row.dish_id);
-    if (!dish) continue;
-    const restaurant = await repo.getRestaurantById(dish.restaurant_id);
-    if (!restaurant) continue;
+    const { dish, restaurant } = row;
 
     restaurantSet.add(restaurant.id);
     const safety = checkDishSafety(dish, user, restaurant);
@@ -466,26 +463,19 @@ export async function getMenuTool(
 export async function addToCartTool(
   repo: Repository,
   user: User,
-  rawArgs: z.infer<typeof AddToCartSchema>
+  rawArgs: z.infer<typeof AddToCartSchema>,
+  cartOptions?: BuildCartOptions
 ): Promise<ToolResult> {
   const args = AddToCartSchema.parse(rawArgs);
-  const dish = await repo.getDishById(args.dish_id);
-  if (!dish) {
+  const found = await repo.getDishWithRestaurant(args.dish_id);
+  if (!found) {
     return {
       ok: false,
       code: 'DISH_NOT_FOUND',
       error: `Dish "${args.dish_id}" was not found.`,
     };
   }
-
-  const restaurant = await repo.getRestaurantById(dish.restaurant_id);
-  if (!restaurant) {
-    return {
-      ok: false,
-      code: 'RESTAURANT_NOT_FOUND',
-      error: `Restaurant "${dish.restaurant_id}" for dish "${dish.id}" was not found.`,
-    };
-  }
+  const { dish, restaurant } = found;
 
   // Enforce ALL guardrails BEFORE writing to the database
   const safety = checkDishSafety(dish, user, restaurant);
@@ -507,7 +497,7 @@ export async function addToCartTool(
   }
 
   await repo.upsertCartItem(user.id, dish.id, args.quantity, args.set_quantity ? 'set' : 'add');
-  const cart = await buildCartSummary(repo, user);
+  const cart = await buildCartSummary(repo, user, cartOptions);
 
   return {
     ok: true,

@@ -16,9 +16,47 @@ interface SafeFoodImageProps {
   alt: string;
   className?: string;
   loading?: 'lazy' | 'eager';
+  fetchPriority?: 'high' | 'low' | 'auto';
+  decoding?: 'async' | 'sync' | 'auto';
+  width?: number;
+  height?: number;
+  resizeWidth?: number;
   cuisine?: string;
   restaurantId?: string;
   retryKey?: number;
+}
+
+function optimizeExternalImageUrl(rawUrl: string, resizeWidth?: number): string {
+  if (!rawUrl || !resizeWidth || rawUrl.startsWith('/') || rawUrl.startsWith('data:')) {
+    return rawUrl;
+  }
+  if (!/^https:\/\//i.test(rawUrl)) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname === 'images.unsplash.com') {
+      if (!parsed.searchParams.has('w')) parsed.searchParams.set('w', String(resizeWidth));
+      if (!parsed.searchParams.has('q')) parsed.searchParams.set('q', '75');
+      if (!parsed.searchParams.has('auto')) parsed.searchParams.set('auto', 'format');
+      return parsed.toString();
+    }
+    if (parsed.hostname === 'images.pexels.com') {
+      if (!parsed.searchParams.has('w')) parsed.searchParams.set('w', String(resizeWidth));
+      if (!parsed.searchParams.has('auto')) parsed.searchParams.set('auto', 'compress');
+      return parsed.toString();
+    }
+    if (parsed.hostname === 'res.cloudinary.com' && parsed.pathname.includes('/upload/')) {
+      if (!/\/upload\/[^/]*w_\d+/.test(parsed.pathname)) {
+        parsed.pathname = parsed.pathname.replace(
+          '/upload/',
+          `/upload/f_auto,q_auto,w_${resizeWidth}/`
+        );
+      }
+      return parsed.toString();
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
 }
 
 function CategoryIcon({ category, color }: { category: string; color: string }) {
@@ -49,6 +87,11 @@ export const SafeFoodImage: React.FC<SafeFoodImageProps> = ({
   alt,
   className = '',
   loading = 'lazy',
+  fetchPriority,
+  decoding = 'async',
+  width,
+  height,
+  resizeWidth,
   cuisine = '',
   restaurantId = '',
   retryKey = 0,
@@ -95,13 +138,19 @@ export const SafeFoodImage: React.FC<SafeFoodImageProps> = ({
     );
   }
 
-  const effectiveSrc = retryKey > 0 ? `${src}${src.includes('?') ? '&' : '?'}r=${retryKey}` : src;
+  const optimized = optimizeExternalImageUrl(src, resizeWidth);
+  const effectiveSrc =
+    retryKey > 0 ? `${optimized}${optimized.includes('?') ? '&' : '?'}r=${retryKey}` : optimized;
 
   return (
     <img
       src={effectiveSrc}
       alt={alt}
       loading={loading}
+      decoding={decoding}
+      fetchPriority={fetchPriority}
+      width={width}
+      height={height}
       className={className}
       onError={() => setFailed(true)}
     />

@@ -87,7 +87,7 @@ export function MenuView({
   loading,
   user,
   cart,
-  cartBusyId,
+  cartBusyId: _cartBusyId,
   onBack,
   onAdd,
   onUpdateQty,
@@ -143,6 +143,8 @@ export function MenuView({
           restaurantId={restaurant.id}
           retryKey={imageRetryKey}
           loading="eager"
+          fetchPriority="high"
+          resizeWidth={1200}
           className={`absolute inset-0 h-full w-full object-cover ${
             !restaurant.is_open ? 'grayscale opacity-70' : ''
           }`}
@@ -281,7 +283,6 @@ export function MenuView({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {filteredDishes.map((dish) => {
             const qty = qtyByDishId.get(dish.id) ?? 0;
-            const busy = cartBusyId === dish.id;
             const blockedForUser = Boolean(
               user && (dish.blocked_allergens.length > 0 || !dish.diet_compatible)
             );
@@ -363,6 +364,9 @@ export function MenuView({
                     <SafeFoodImage
                       src={uniqueDishImages.get(dish.id) ?? ''}
                       alt={dish.name}
+                      loading="lazy"
+                      decoding="async"
+                      resizeWidth={280}
                       cuisine={restaurant.cuisine}
                       restaurantId={restaurant.id}
                       retryKey={imageRetryKey}
@@ -377,10 +381,9 @@ export function MenuView({
                       <div className="inline-flex h-9 items-center rounded-xl border border-emerald-200 bg-white shadow-md">
                         <button
                           type="button"
-                          disabled={busy}
                           onClick={() => onUpdateQty(dish.id, qty - 1)}
                           aria-label={`Decrease quantity of ${dish.name}`}
-                          className="flex h-full w-8 items-center justify-center text-[#16A34A] hover:bg-emerald-50 rounded-l-xl disabled:opacity-40 cursor-pointer"
+                          className="flex h-full w-8 items-center justify-center text-[#16A34A] hover:bg-emerald-50 active:scale-95 rounded-l-xl cursor-pointer transition"
                         >
                           <Minus className="h-3.5 w-3.5" strokeWidth={2.5} />
                         </button>
@@ -389,10 +392,10 @@ export function MenuView({
                         </span>
                         <button
                           type="button"
-                          disabled={busy || qty >= 50}
+                          disabled={qty >= 50}
                           onClick={() => onUpdateQty(dish.id, qty + 1)}
                           aria-label={`Increase quantity of ${dish.name}`}
-                          className="flex h-full w-8 items-center justify-center text-[#16A34A] hover:bg-emerald-50 rounded-r-xl disabled:opacity-40 cursor-pointer"
+                          className="flex h-full w-8 items-center justify-center text-[#16A34A] hover:bg-emerald-50 active:scale-95 rounded-r-xl disabled:opacity-40 cursor-pointer transition"
                         >
                           <Plus className="h-3.5 w-3.5" strokeWidth={2.5} />
                         </button>
@@ -400,9 +403,8 @@ export function MenuView({
                     ) : (
                       <button
                         type="button"
-                        disabled={busy}
                         onClick={() => onAdd(dish)}
-                        className={`h-9 min-w-[92px] rounded-xl border bg-white px-5 text-xs font-extrabold tracking-wide shadow-md transition cursor-pointer disabled:opacity-50 ${
+                        className={`h-9 min-w-[92px] rounded-xl border bg-white px-5 text-xs font-extrabold tracking-wide shadow-md transition active:scale-95 cursor-pointer ${
                           !restaurant.is_open
                             ? 'border-slate-200 text-slate-400'
                             : blockedForUser
@@ -410,7 +412,7 @@ export function MenuView({
                               : 'border-slate-200 text-[#16A34A] hover:bg-emerald-50 hover:border-emerald-300'
                         }`}
                       >
-                        {busy ? '…' : 'ADD'}
+                        ADD
                       </button>
                     )}
                   </div>

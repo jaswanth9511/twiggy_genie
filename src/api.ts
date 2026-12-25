@@ -68,7 +68,7 @@ export function fetchHealth() {
 
 export function fetchCuisinesApi(city?: string) {
   const q = city && city !== 'All Cities' ? `?city=${encodeURIComponent(city)}` : '';
-  return request<{ cuisines: CuisineSummary[] }>(`/api/catalog/cuisines${q}`);
+  return request<{ cuisines: CuisineSummary[] }>(`/api/cuisines${q}`);
 }
 
 export interface RestaurantQueryParams {
@@ -83,6 +83,8 @@ export interface RestaurantQueryParams {
   max_eta?: number;
   open_only?: boolean;
   sort?: 'rating' | 'eta' | 'cost_asc';
+  limit?: number;
+  offset?: number;
 }
 
 export function fetchRestaurantsApi(params: RestaurantQueryParams, token?: string | null) {
@@ -98,17 +100,22 @@ export function fetchRestaurantsApi(params: RestaurantQueryParams, token?: strin
   if (params.max_eta && params.max_eta > 0) sp.set('max_eta', String(params.max_eta));
   if (params.open_only) sp.set('open_only', 'true');
   if (params.sort) sp.set('sort', params.sort);
+  if (params.limit && params.limit > 0) sp.set('limit', String(params.limit));
+  if (params.offset && params.offset > 0) sp.set('offset', String(params.offset));
   const qs = sp.toString();
-  return request<{ city: string; total: number; restaurants: StorefrontRestaurant[] }>(
-    `/api/catalog/restaurants${qs ? `?${qs}` : ''}`,
-    {},
-    token
-  );
+  return request<{
+    city: string;
+    total: number;
+    limit: number;
+    offset: number;
+    has_more: boolean;
+    restaurants: StorefrontRestaurant[];
+  }>(`/api/restaurants${qs ? `?${qs}` : ''}`, {}, token);
 }
 
 export function fetchRestaurantMenuApi(restaurantId: string, token?: string | null) {
   return request<{ restaurant: RestaurantDetail; dishes: MenuDish[] }>(
-    `/api/catalog/restaurants/${encodeURIComponent(restaurantId)}/menu`,
+    `/api/restaurants/${encodeURIComponent(restaurantId)}/menu`,
     {},
     token
   );
@@ -150,6 +157,17 @@ export function verifyOtpApi(phone: string, otp: string, city?: string) {
   return request<{ token: string; user: PublicUser }>('/api/auth/otp/verify', {
     method: 'POST',
     body: JSON.stringify({ phone, otp, city }),
+  });
+}
+
+export function fetchAuthConfigApi() {
+  return request<{ googleClientId: string | null }>('/api/auth/config');
+}
+
+export function googleSignInCredentialApi(credential: string, city?: string) {
+  return request<{ token: string; user: PublicUser }>('/api/auth/google', {
+    method: 'POST',
+    body: JSON.stringify({ credential, city }),
   });
 }
 
@@ -356,25 +374,68 @@ export function fetchCartApi(
   return request<{ cart: CartSummary }>(`/api/cart${qs ? `?${qs}` : ''}`, {}, token);
 }
 
-export function addToCartApi(token: string, dishId: string, quantity = 1) {
+export interface CartContextOptions {
+  coupon_code?: string | null;
+  payment_method?: PaymentMethod | null;
+  address_id?: string | null;
+}
+
+export function addToCartApi(
+  token: string,
+  dishId: string,
+  quantity = 1,
+  options?: CartContextOptions & { set_quantity?: boolean }
+) {
   return request<{ ok: boolean; data: { cart: CartSummary } }>(
     '/api/cart',
-    { method: 'POST', body: JSON.stringify({ dish_id: dishId, quantity }) },
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        dish_id: dishId,
+        quantity,
+        set_quantity: options?.set_quantity,
+        coupon_code: options?.coupon_code ?? undefined,
+        payment_method: options?.payment_method ?? undefined,
+        address_id: options?.address_id ?? undefined,
+      }),
+    },
     token
   );
 }
 
-export function updateCartItemApi(token: string, dishId: string, quantity: number) {
+export function updateCartItemApi(
+  token: string,
+  dishId: string,
+  quantity: number,
+  options?: CartContextOptions
+) {
   return request<{ ok: boolean; data?: { cart: CartSummary }; cart?: CartSummary }>(
     `/api/cart/${encodeURIComponent(dishId)}`,
-    { method: 'PATCH', body: JSON.stringify({ quantity }) },
+    {
+      method: 'PATCH',
+      body: JSON.stringify({
+        quantity,
+        coupon_code: options?.coupon_code ?? undefined,
+        payment_method: options?.payment_method ?? undefined,
+        address_id: options?.address_id ?? undefined,
+      }),
+    },
     token
   );
 }
 
-export function removeCartItemApi(token: string, dishId: string) {
+export function removeCartItemApi(
+  token: string,
+  dishId: string,
+  options?: CartContextOptions
+) {
+  const sp = new URLSearchParams();
+  if (options?.coupon_code) sp.set('coupon_code', options.coupon_code);
+  if (options?.payment_method) sp.set('payment_method', options.payment_method);
+  if (options?.address_id) sp.set('address_id', options.address_id);
+  const qs = sp.toString();
   return request<{ ok: boolean; cart: CartSummary }>(
-    `/api/cart/${encodeURIComponent(dishId)}`,
+    `/api/cart/${encodeURIComponent(dishId)}${qs ? `?${qs}` : ''}`,
     { method: 'DELETE' },
     token
   );

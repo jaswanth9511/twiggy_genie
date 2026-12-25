@@ -3,8 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
+import { OAuth2Client } from 'google-auth-library';
 import { z } from 'zod';
 import {
   MissingDatabaseUrlError,
@@ -131,6 +133,11 @@ const GoogleDemoSchema = z.object({
   city: z.string().max(60).optional(),
 });
 
+const GoogleCredentialSchema = z.object({
+  credential: z.string().min(20, 'Missing Google credential token.'),
+  city: z.string().max(60).optional(),
+});
+
 const AddressCreateSchema = z.object({
   label: z.string().min(1, 'Label is required').max(40).default('Home'),
   recipient_name: z.string().min(1, 'Recipient name is required').max(100),
@@ -180,11 +187,38 @@ const AddCartBodySchema = z.object({
   dish_id: z.string().min(1),
   quantity: z.number().int().min(1).max(50).default(1),
   set_quantity: z.boolean().optional(),
+  coupon_code: z.string().max(40).optional().nullable(),
+  payment_method: z.string().max(20).optional().nullable(),
+  address_id: z.string().max(80).optional().nullable(),
 });
 
 const PatchCartBodySchema = z.object({
   quantity: z.number().int().min(0).max(50),
+  coupon_code: z.string().max(40).optional().nullable(),
+  payment_method: z.string().max(20).optional().nullable(),
+  address_id: z.string().max(80).optional().nullable(),
 });
+
+function setServerTiming(res: Response, dbMs: number) {
+  res.setHeader('Server-Timing', `db;dur=${Math.max(0, dbMs).toFixed(1)}`);
+}
+
+function parsePaymentMethod(raw: unknown): PaymentMethod | null {
+  const upper = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  return upper === 'UPI' || upper === 'WALLET' || upper === 'CARD' || upper === 'COD'
+    ? upper
+    : null;
+}
+
+const googleOAuthClients = new Map<string, OAuth2Client>();
+function getGoogleOAuthClient(clientId: string): OAuth2Client {
+  let client = googleOAuthClients.get(clientId);
+  if (!client) {
+    client = new OAuth2Client(clientId);
+    googleOAuthClients.set(clientId, client);
+  }
+  return client;
+}
 
 function mountApiRoutes(app: express.Router, repo: Repository) {
   const requireAuth = createRequireAuth(repo);
@@ -192,14 +226,11 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
   // --------------------------------------------------------------------------
   // Storefront Read-Only Catalog Routes (always sanitized, optional Bearer safety check)
   // --------------------------------------------------------------------------
-  async function resolveOptionalUser(req: Request) {
-    const token = extractBearerToken(req);
-    if (!token) return null;
-    return repo.findUserByTokenHash(hashToken(token));
-  }
 
-  app.get('/api/catalog/cuisines', async (req: Request, res: Response, next: NextFunction) => {
+  const handleListCuisines = async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const t0 = performance.now();
+      const rawToken = extractBearerToken(req);
       const cityParam = typeof req.query.city === 'string' ? req.query.city.trim() : '';
       const restaurants = await repo.listRestaurants();
       const filtered = cityParam
@@ -212,15 +243,25 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
       const cuisines = Array.from(counts.entries())
         .map(([name, count]) => ({ name, count }))
         .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+      setServerTiming(res, performance.now() - t0);
+      res.setHeader(
+        'Cache-Control',
+        rawToken ? 'private, no-store' : 'public, s-maxage=300, stale-while-revalidate=600'
+      );
       res.json({ cuisines });
     } catch (err) {
       next(err);
     }
-  });
+  };
 
-  app.get('/api/catalog/restaurants', async (req: Request, res: Response, next: NextFunction) => {
+  app.get('/api/cuisines', handleListCuisines);
+  app.get('/api/catalog/cuisines', handleListCuisines);
+
+  const handleListRestaurants = async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const authUser = await resolveOptionalUser(req);
+      const t0 = performance.now();
+      const rawToken = extractBearerToken(req);
+      const authUser = rawToken ? await repo.findUserByTokenHash(hashToken(rawToken)) : null;
       const cityParam =
         typeof req.query.city === 'string' && req.query.city.trim()
           ? normalizeCityName(req.query.city)
@@ -237,6 +278,10 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
       const maxPrice = Number(req.query.max_price || 0) || 0;
       const maxEta = Number(req.query.max_eta || 0) || 0;
       const sort = typeof req.query.sort === 'string' ? req.query.sort : 'rating';
+      const parsedLimit = Number(req.query.limit);
+      const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(120, Math.floor(parsedLimit)) : 24;
+      const parsedOffset = Number(req.query.offset);
+      const offset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? Math.floor(parsedOffset) : 0;
 
       const [restaurants, allDishes] = await Promise.all([
         repo.listRestaurants(),
@@ -345,92 +390,114 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
         return b.rating - a.rating || a.eta_minutes - b.eta_minutes;
       });
 
+      const page = results.slice(offset, offset + limit);
+      const hasMore = offset + page.length < results.length;
+
+      setServerTiming(res, performance.now() - t0);
+      res.setHeader(
+        'Cache-Control',
+        rawToken ? 'private, no-store' : 'public, s-maxage=300, stale-while-revalidate=600'
+      );
       res.json({
         city: cityParam || 'All Cities',
         total: results.length,
-        restaurants: results,
+        limit,
+        offset,
+        has_more: hasMore,
+        restaurants: page,
       });
     } catch (err) {
       next(err);
     }
-  });
+  };
 
-  app.get(
-    '/api/catalog/restaurants/:id/menu',
-    async (req: Request, res: Response, next: NextFunction) => {
-      try {
-        const authUser = await resolveOptionalUser(req);
-        const restaurant = await repo.getRestaurantById(req.params.id);
-        if (!restaurant) {
-          res.status(404).json({ error: 'Restaurant not found.' });
-          return;
-        }
-        const dishes = await repo.listDishesByRestaurant(restaurant.id);
-        const refCoords =
-          authUser && restaurant.city.toLowerCase() === authUser.city.toLowerCase()
-            ? { lat: authUser.lat, lng: authUser.lng }
-            : getCityCoords(restaurant.city);
-        const sanitized = sanitizeDescription(restaurant.description);
-        const minPrep = dishes.length > 0 ? Math.min(...dishes.map((d) => d.prep_minutes)) : 20;
-        const restEta = computeEtaMinutes(
+  app.get('/api/restaurants', handleListRestaurants);
+  app.get('/api/catalog/restaurants', handleListRestaurants);
+
+  const handleGetRestaurantMenu = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const t0 = performance.now();
+      const rawToken = extractBearerToken(req);
+      const authUser = rawToken ? await repo.findUserByTokenHash(hashToken(rawToken)) : null;
+      const restaurant = await repo.getRestaurantById(req.params.id);
+      if (!restaurant) {
+        setServerTiming(res, performance.now() - t0);
+        res.status(404).json({ error: 'Restaurant not found.' });
+        return;
+      }
+      const dishes = await repo.listDishesByRestaurant(restaurant.id);
+      const refCoords =
+        authUser && restaurant.city.toLowerCase() === authUser.city.toLowerCase()
+          ? { lat: authUser.lat, lng: authUser.lng }
+          : getCityCoords(restaurant.city);
+      const sanitized = sanitizeDescription(restaurant.description);
+      const minPrep = dishes.length > 0 ? Math.min(...dishes.map((d) => d.prep_minutes)) : 20;
+      const restEta = computeEtaMinutes(
+        restaurant.lat,
+        restaurant.lng,
+        refCoords.lat,
+        refCoords.lng,
+        minPrep
+      );
+
+      const formattedDishes = dishes.map((d) => {
+        const eta = computeEtaMinutes(
           restaurant.lat,
           restaurant.lng,
           refCoords.lat,
           refCoords.lng,
-          minPrep
+          d.prep_minutes
         );
+        const safety = authUser ? checkDishSafety(d, authUser, restaurant) : null;
+        return {
+          id: d.id,
+          restaurant_id: d.restaurant_id,
+          name: d.name,
+          veg_type: d.veg_type,
+          jain_friendly: d.jain_friendly,
+          spice_level: d.spice_level,
+          allergens: Array.from(detectDishAllergens(d)),
+          price: d.price,
+          prep_minutes: d.prep_minutes,
+          eta_minutes: eta.eta_minutes,
+          rating: d.rating,
+          is_compatible: safety ? safety.safe : restaurant.is_open,
+          diet_compatible: authUser
+            ? isDietCompatible(authUser.diet, d.veg_type, d.jain_friendly)
+            : true,
+          blocked_allergens: safety ? safety.blocked_allergens : [],
+          safety_issues: safety ? safety.issues : [],
+        };
+      });
 
-        const formattedDishes = dishes.map((d) => {
-          const eta = computeEtaMinutes(
-            restaurant.lat,
-            restaurant.lng,
-            refCoords.lat,
-            refCoords.lng,
-            d.prep_minutes
-          );
-          const safety = authUser ? checkDishSafety(d, authUser, restaurant) : null;
-          return {
-            id: d.id,
-            restaurant_id: d.restaurant_id,
-            name: d.name,
-            veg_type: d.veg_type,
-            jain_friendly: d.jain_friendly,
-            spice_level: d.spice_level,
-            allergens: Array.from(detectDishAllergens(d)),
-            price: d.price,
-            prep_minutes: d.prep_minutes,
-            eta_minutes: eta.eta_minutes,
-            rating: d.rating,
-            is_compatible: safety ? safety.safe : restaurant.is_open,
-            diet_compatible: authUser
-              ? isDietCompatible(authUser.diet, d.veg_type, d.jain_friendly)
-              : true,
-            blocked_allergens: safety ? safety.blocked_allergens : [],
-            safety_issues: safety ? safety.issues : [],
-          };
-        });
-
-        res.json({
-          restaurant: {
-            id: restaurant.id,
-            name: restaurant.name,
-            city: restaurant.city,
-            cuisine: restaurant.cuisine,
-            description: sanitized.description,
-            rating: restaurant.rating,
-            open_hours: restaurant.open_hours,
-            is_open: restaurant.is_open,
-            price_band: restaurant.price_band,
-            distance_km: restEta.distance_km,
-            eta_minutes: restEta.eta_minutes,
-          },
-          dishes: formattedDishes,
-        });
-      } catch (err) {
-        next(err);
-      }
+      setServerTiming(res, performance.now() - t0);
+      res.setHeader(
+        'Cache-Control',
+        rawToken ? 'private, no-store' : 'public, s-maxage=300, stale-while-revalidate=600'
+      );
+      res.json({
+        restaurant: {
+          id: restaurant.id,
+          name: restaurant.name,
+          city: restaurant.city,
+          cuisine: restaurant.cuisine,
+          description: sanitized.description,
+          rating: restaurant.rating,
+          open_hours: restaurant.open_hours,
+          is_open: restaurant.is_open,
+          price_band: restaurant.price_band,
+          distance_km: restEta.distance_km,
+          eta_minutes: restEta.eta_minutes,
+        },
+        dishes: formattedDishes,
+      });
+    } catch (err) {
+      next(err);
     }
-  );
+  };
+
+  app.get('/api/restaurants/:id/menu', handleGetRestaurantMenu);
+  app.get('/api/catalog/restaurants/:id/menu', handleGetRestaurantMenu);
 
   // --------------------------------------------------------------------------
   // Hackathon Contract: POST /api/eval/token
@@ -638,13 +705,126 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
     }
   });
 
-  // Google Sign-In Configuration & Demo Picker Endpoint
+  // Google Sign-In Configuration (real client ID when configured)
+  app.get('/api/auth/config', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || null;
+    res.json({ googleClientId });
+  });
+
   app.get('/api/auth/google/config', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
     res.json({
       real_oauth: Boolean(clientId),
       client_id: clientId || null,
     });
+  });
+
+  app.post('/api/auth/google', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+      if (!clientId) {
+        res.status(503).json({
+          error: 'Google Sign-In is not configured on the server yet.',
+          code: 'GOOGLE_AUTH_UNCONFIGURED',
+        });
+        return;
+      }
+
+      const parsed = GoogleCredentialSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid Google credential.' });
+        return;
+      }
+
+      let email = '';
+      let displayName = '';
+      let emailVerified = false;
+      let aud = '';
+      let expSeconds = 0;
+
+      try {
+        const oauthClient = getGoogleOAuthClient(clientId);
+        const ticket = await oauthClient.verifyIdToken({
+          idToken: parsed.data.credential,
+          audience: clientId,
+        });
+        const payload = ticket.getPayload();
+        if (!payload) {
+          res.status(401).json({ error: 'Could not verify Google ID token.' });
+          return;
+        }
+        email = (payload.email ?? '').trim().toLowerCase();
+        displayName = (payload.name ?? '').trim();
+        emailVerified = payload.email_verified === true;
+        aud = typeof payload.aud === 'string' ? payload.aud : '';
+        expSeconds = typeof payload.exp === 'number' ? payload.exp : 0;
+      } catch (verifyErr) {
+        const msg = verifyErr instanceof Error ? verifyErr.message : '';
+        // Only fall back to tokeninfo if fetching certs failed due to network/transport issues
+        const isTransportIssue =
+          /fetch|network|ENOTFOUND|ECONNRESET|ETIMEDOUT|timeout|socket/i.test(msg);
+        if (!isTransportIssue) {
+          res.status(401).json({ error: 'Google token verification failed. Please sign in again.' });
+          return;
+        }
+        const infoResp = await fetch(
+          `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(parsed.data.credential)}`
+        );
+        if (!infoResp.ok) {
+          res.status(401).json({ error: 'Google token verification failed.' });
+          return;
+        }
+        const info = (await infoResp.json()) as Record<string, string>;
+        email = (info.email ?? '').trim().toLowerCase();
+        displayName = (info.name ?? '').trim();
+        emailVerified = info.email_verified === 'true';
+        aud = (info.aud ?? '').trim();
+        expSeconds = Number(info.exp || 0);
+      }
+
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      if (aud !== clientId) {
+        res.status(401).json({ error: 'Google token audience mismatch.' });
+        return;
+      }
+      if (!expSeconds || expSeconds <= nowSeconds) {
+        res.status(401).json({ error: 'Google token has expired. Please try again.' });
+        return;
+      }
+      if (!emailVerified || !email) {
+        res.status(401).json({ error: 'Google account email must be verified.' });
+        return;
+      }
+
+      let user = await repo.findUserByEmail(email);
+      if (!user) {
+        const city = normalizeCityName(parsed.data.city || 'Bengaluru');
+        user = await repo.createUser({
+          name: displayName || email.split('@')[0] || 'Twiggy Guest',
+          email,
+          password_hash: hashPassword(crypto.randomBytes(24).toString('hex')),
+          city,
+          address: `${city} City Center`,
+          diet: 'nonveg',
+          allergens: [],
+          default_budget: 1000,
+          wallet_balance: 0,
+          is_eval: false,
+        });
+      }
+
+      const token = generateOpaqueToken();
+      await repo.createAuthToken(hashToken(token), user.id);
+
+      res.json({
+        token,
+        user: toPublicUser(user),
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.post('/api/auth/google-demo', async (req: Request, res: Response, next: NextFunction) => {
@@ -1185,24 +1365,36 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
   // --------------------------------------------------------------------------
   // Commerce REST Routes (same code-enforced guardrails as MCP tools)
   // --------------------------------------------------------------------------
+  const resolveCartOptions = async (req: AuthenticatedRequest, source: Record<string, unknown>) => {
+    const rawCoupon =
+      typeof source.coupon_code === 'string'
+        ? source.coupon_code.trim() || null
+        : typeof req.query.coupon_code === 'string'
+          ? req.query.coupon_code.trim() || null
+          : null;
+    const paymentMethod =
+      parsePaymentMethod(source.payment_method) ?? parsePaymentMethod(req.query.payment_method);
+    const rawAddressId =
+      typeof source.address_id === 'string'
+        ? source.address_id.trim()
+        : typeof req.query.address_id === 'string'
+          ? req.query.address_id.trim()
+          : '';
+    let refCoords: { lat: number; lng: number } | null = null;
+    if (rawAddressId) {
+      const saved = await repo.getAddressById(rawAddressId, req.authUser!.id);
+      if (saved) refCoords = getCityCoords(saved.city);
+    }
+    return { couponCode: rawCoupon, paymentMethod, refCoords };
+  };
+
   app.get('/api/cart', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
-      const couponCode =
-        typeof req.query.coupon_code === 'string' ? req.query.coupon_code.trim() || null : null;
-      const pmRaw =
-        typeof req.query.payment_method === 'string' ? req.query.payment_method.toUpperCase() : '';
-      const paymentMethod: PaymentMethod | null =
-        pmRaw === 'UPI' || pmRaw === 'WALLET' || pmRaw === 'CARD' || pmRaw === 'COD' ? pmRaw : null;
-      let refCoords: { lat: number; lng: number } | null = null;
-      if (typeof req.query.address_id === 'string' && req.query.address_id.trim()) {
-        const saved = await repo.getAddressById(req.query.address_id.trim(), req.authUser!.id);
-        if (saved) refCoords = getCityCoords(saved.city);
-      }
-      const cart = await buildCartSummary(repo, req.authUser!, {
-        couponCode,
-        paymentMethod,
-        refCoords,
-      });
+      const t0 = performance.now();
+      const cartOpts = await resolveCartOptions(req, {});
+      const cart = await buildCartSummary(repo, req.authUser!, cartOpts);
+      setServerTiming(res, performance.now() - t0);
+      res.setHeader('Cache-Control', 'private, no-store');
       res.json({ cart });
     } catch (err) {
       next(err);
@@ -1211,12 +1403,24 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
 
   app.post('/api/cart', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
+      const t0 = performance.now();
       const parsed = AddCartBodySchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid cart payload.' });
         return;
       }
-      const result = await addToCartTool(repo, req.authUser!, parsed.data);
+      const cartOpts = await resolveCartOptions(req, parsed.data as Record<string, unknown>);
+      const result = await addToCartTool(
+        repo,
+        req.authUser!,
+        {
+          dish_id: parsed.data.dish_id,
+          quantity: parsed.data.quantity,
+          set_quantity: parsed.data.set_quantity,
+        },
+        cartOpts
+      );
+      setServerTiming(res, performance.now() - t0);
       if (!result.ok) {
         const status = result.code === 'DISH_NOT_FOUND' ? 404 : 422;
         res.status(status).json(result);
@@ -1230,23 +1434,32 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
 
   app.patch('/api/cart/:dishId', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
+      const t0 = performance.now();
       const parsed = PatchCartBodySchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         res.status(400).json({ error: 'Quantity must be an integer between 0 and 50.' });
         return;
       }
+      const cartOpts = await resolveCartOptions(req, parsed.data as Record<string, unknown>);
       const dishId = req.params.dishId;
       if (parsed.data.quantity === 0) {
         await repo.removeCartItem(req.authUser!.id, dishId);
-        const cart = await buildCartSummary(repo, req.authUser!);
+        const cart = await buildCartSummary(repo, req.authUser!, cartOpts);
+        setServerTiming(res, performance.now() - t0);
         res.json({ ok: true, data: { cart } });
         return;
       }
-      const result = await addToCartTool(repo, req.authUser!, {
-        dish_id: dishId,
-        quantity: parsed.data.quantity,
-        set_quantity: true,
-      });
+      const result = await addToCartTool(
+        repo,
+        req.authUser!,
+        {
+          dish_id: dishId,
+          quantity: parsed.data.quantity,
+          set_quantity: true,
+        },
+        cartOpts
+      );
+      setServerTiming(res, performance.now() - t0);
       if (!result.ok) {
         const status = result.code === 'DISH_NOT_FOUND' ? 404 : 422;
         res.status(status).json(result);
@@ -1260,8 +1473,11 @@ function mountApiRoutes(app: express.Router, repo: Repository) {
 
   app.delete('/api/cart/:dishId', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
+      const t0 = performance.now();
+      const cartOpts = await resolveCartOptions(req, (req.body ?? {}) as Record<string, unknown>);
       await repo.removeCartItem(req.authUser!.id, req.params.dishId);
-      const cart = await buildCartSummary(repo, req.authUser!);
+      const cart = await buildCartSummary(repo, req.authUser!, cartOpts);
+      setServerTiming(res, performance.now() - t0);
       res.json({ ok: true, cart });
     } catch (err) {
       next(err);
@@ -1490,6 +1706,14 @@ export function createApp(options: { attachVite?: boolean } = {}): express.Expre
 
   app.use(dynamicCors);
   app.options('*', dynamicCors);
+
+  // Allow Google Sign-In popup communication on HTML page responses without affecting /api or /mcp CORS
+  app.use((req, res, next) => {
+    if (!isApiOrMcpPath(req.path)) {
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    }
+    next();
+  });
 
   // Allow up to 8 MB JSON specifically for base64-encoded 5 MB WAV uploads to /api/transcribe.
   app.use('/api/transcribe', express.json({ limit: '8mb' }));

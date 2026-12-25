@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import {
   ArrowUpDown,
   Clock,
@@ -36,11 +36,15 @@ interface Props {
   selectedCity: string;
   cuisines: CuisineSummary[];
   restaurants: StorefrontRestaurant[];
+  totalRestaurants: number;
+  hasMore: boolean;
+  loadingMore: boolean;
   loading: boolean;
   searchQuery: string;
   filters: HomeFilters;
   onChangeFilters: (next: Partial<HomeFilters>) => void;
   onClearFilters: () => void;
+  onLoadMore: () => void;
   onSelectRestaurant: (restaurantId: string) => void;
   onOpenGenie: (prompt?: string) => void;
   imageRetryKey?: number;
@@ -58,33 +62,31 @@ function formatPriceBand(band: number): string {
   return '₹'.repeat(count);
 }
 
-const PAGE_SIZE = 12;
+
 
 export function HomeView({
   user,
   selectedCity,
   cuisines,
   restaurants,
+  totalRestaurants,
+  hasMore,
+  loadingMore,
   loading,
   searchQuery,
   filters,
   onChangeFilters,
   onClearFilters,
+  onLoadMore,
   onSelectRestaurant,
   onOpenGenie,
   imageRetryKey = 0,
 }: Props) {
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
-
-  const visibleRestaurants = useMemo(
-    () => restaurants.slice(0, visibleCount),
-    [restaurants, visibleCount]
-  );
   const coverImageById = useMemo(
-    () => assignUniqueRestaurantImages(visibleRestaurants),
-    [visibleRestaurants]
+    () => assignUniqueRestaurantImages(restaurants),
+    [restaurants]
   );
-  const remaining = Math.max(0, restaurants.length - visibleCount);
+  const remaining = Math.max(0, totalRestaurants - restaurants.length);
 
   const hasActiveFilter =
     Boolean(filters.cuisine) ||
@@ -116,6 +118,8 @@ export function HomeView({
           src={HERO_BANNER_IMAGE}
           alt="Delicious Indian feast spread with biryani, dosa, butter paneer, naan, and chaat"
           loading="eager"
+          fetchPriority="high"
+          resizeWidth={1280}
           className="absolute inset-0 h-full w-full object-cover object-center scale-[1.01]"
         />
         <div
@@ -148,10 +152,7 @@ export function HomeView({
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ maxPrice: filters.maxPrice === 300 ? 0 : 300 });
-              }}
+              onClick={() => onChangeFilters({ maxPrice: filters.maxPrice === 300 ? 0 : 300 })}
               className={`rounded-full px-3.5 py-1.5 text-xs font-semibold backdrop-blur-sm transition cursor-pointer ${
                 filters.maxPrice === 300
                   ? 'bg-white text-slate-900'
@@ -162,10 +163,7 @@ export function HomeView({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ maxEta: filters.maxEta === 30 ? 0 : 30 });
-              }}
+              onClick={() => onChangeFilters({ maxEta: filters.maxEta === 30 ? 0 : 30 })}
               className={`rounded-full px-3.5 py-1.5 text-xs font-semibold backdrop-blur-sm transition cursor-pointer ${
                 filters.maxEta === 30
                   ? 'bg-white text-slate-900'
@@ -176,10 +174,7 @@ export function HomeView({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ minRating: filters.minRating === 4.5 ? 0 : 4.5 });
-              }}
+              onClick={() => onChangeFilters({ minRating: filters.minRating === 4.5 ? 0 : 4.5 })}
               className={`rounded-full px-3.5 py-1.5 text-xs font-semibold backdrop-blur-sm transition cursor-pointer ${
                 filters.minRating === 4.5
                   ? 'bg-white text-slate-900'
@@ -190,10 +185,7 @@ export function HomeView({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ jain: !filters.jain });
-              }}
+              onClick={() => onChangeFilters({ jain: !filters.jain })}
               className={`inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 text-xs font-semibold backdrop-blur-sm transition cursor-pointer ${
                 filters.jain
                   ? 'bg-[#16A34A] text-white'
@@ -205,10 +197,7 @@ export function HomeView({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ spicy: !filters.spicy });
-              }}
+              onClick={() => onChangeFilters({ spicy: !filters.spicy })}
               className={`inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 text-xs font-semibold backdrop-blur-sm transition cursor-pointer ${
                 filters.spicy
                   ? 'bg-amber-500 text-white'
@@ -231,10 +220,7 @@ export function HomeView({
           {filters.cuisine && (
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ cuisine: '' });
-              }}
+              onClick={() => onChangeFilters({ cuisine: '' })}
               className="text-xs font-bold text-[#FC8019] hover:underline cursor-pointer"
             >
               Show all cuisines
@@ -249,10 +235,7 @@ export function HomeView({
               <button
                 key={c.name}
                 type="button"
-                onClick={() => {
-                  setVisibleCount(PAGE_SIZE);
-                  onChangeFilters({ cuisine: active ? '' : c.name });
-                }}
+                onClick={() => onChangeFilters({ cuisine: active ? '' : c.name })}
                 className="group flex flex-col items-center gap-2 shrink-0 cursor-pointer"
               >
                 <div
@@ -265,6 +248,9 @@ export function HomeView({
                   <SafeFoodImage
                     src={getCuisineImage(c.name)}
                     alt={c.name}
+                    loading="lazy"
+                    decoding="async"
+                    resizeWidth={200}
                     className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-110"
                   />
                 </div>
@@ -293,7 +279,7 @@ export function HomeView({
             <p className="mt-0.5 text-xs sm:text-sm text-slate-500 tabular-nums">
               {loading
                 ? 'Finding kitchens near you…'
-                : `${restaurants.length} restaurant${restaurants.length === 1 ? '' : 's'} available`}
+                : `${totalRestaurants} restaurant${totalRestaurants === 1 ? '' : 's'} available`}
             </p>
           </div>
         </div>
@@ -308,10 +294,7 @@ export function HomeView({
 
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ pureVeg: !filters.pureVeg });
-              }}
+              onClick={() => onChangeFilters({ pureVeg: !filters.pureVeg })}
               className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition cursor-pointer ${
                 filters.pureVeg
                   ? 'border-[#16A34A] bg-emerald-50 text-[#16A34A]'
@@ -323,10 +306,7 @@ export function HomeView({
 
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ jain: !filters.jain });
-              }}
+              onClick={() => onChangeFilters({ jain: !filters.jain })}
               className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition cursor-pointer ${
                 filters.jain
                   ? 'border-[#16A34A] bg-emerald-50 text-[#16A34A]'
@@ -338,10 +318,7 @@ export function HomeView({
 
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ minRating: filters.minRating === 4.0 ? 0 : 4.0 });
-              }}
+              onClick={() => onChangeFilters({ minRating: filters.minRating === 4.0 ? 0 : 4.0 })}
               className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition cursor-pointer ${
                 filters.minRating === 4.0
                   ? 'border-slate-900 bg-slate-900 text-white'
@@ -353,10 +330,7 @@ export function HomeView({
 
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ maxPrice: filters.maxPrice === 300 ? 0 : 300 });
-              }}
+              onClick={() => onChangeFilters({ maxPrice: filters.maxPrice === 300 ? 0 : 300 })}
               className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition cursor-pointer ${
                 filters.maxPrice === 300
                   ? 'border-slate-900 bg-slate-900 text-white'
@@ -368,10 +342,7 @@ export function HomeView({
 
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ maxEta: filters.maxEta === 30 ? 0 : 30 });
-              }}
+              onClick={() => onChangeFilters({ maxEta: filters.maxEta === 30 ? 0 : 30 })}
               className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition cursor-pointer ${
                 filters.maxEta === 30
                   ? 'border-slate-900 bg-slate-900 text-white'
@@ -383,10 +354,7 @@ export function HomeView({
 
             <button
               type="button"
-              onClick={() => {
-                setVisibleCount(PAGE_SIZE);
-                onChangeFilters({ openOnly: !filters.openOnly });
-              }}
+              onClick={() => onChangeFilters({ openOnly: !filters.openOnly })}
               className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition cursor-pointer ${
                 filters.openOnly
                   ? 'border-slate-900 bg-slate-900 text-white'
@@ -415,10 +383,7 @@ export function HomeView({
             {hasActiveFilter && (
               <button
                 type="button"
-                onClick={() => {
-                  setVisibleCount(PAGE_SIZE);
-                  onClearFilters();
-                }}
+                onClick={onClearFilters}
                 className="rounded-full px-3 py-1.5 text-xs font-bold text-[#FC8019] hover:bg-orange-50 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Clear All
@@ -466,7 +431,7 @@ export function HomeView({
         ) : (
           <>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-8">
-              {visibleRestaurants.map((r) => (
+              {restaurants.map((r, idx) => (
                 <article
                   key={r.id}
                   onClick={() => onSelectRestaurant(r.id)}
@@ -484,6 +449,10 @@ export function HomeView({
                     <SafeFoodImage
                       src={coverImageById.get(r.id) ?? ''}
                       alt={`${r.name} — ${r.cuisine}`}
+                      loading={idx < 2 ? 'eager' : 'lazy'}
+                      fetchPriority={idx < 2 ? 'high' : undefined}
+                      decoding="async"
+                      resizeWidth={640}
                       cuisine={r.cuisine}
                       restaurantId={r.id}
                       retryKey={imageRetryKey}
@@ -578,14 +547,15 @@ export function HomeView({
               ))}
             </div>
 
-            {remaining > 0 && (
+            {hasMore && (
               <div className="flex justify-center pt-4">
                 <button
                   type="button"
-                  onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
-                  className="rounded-full border border-slate-300 bg-white px-7 py-2.5 text-sm font-bold text-slate-800 shadow-xs transition hover:border-[#FC8019] hover:text-[#FC8019] cursor-pointer"
+                  disabled={loadingMore}
+                  onClick={onLoadMore}
+                  className="rounded-full border border-slate-300 bg-white px-7 py-2.5 text-sm font-bold text-slate-800 shadow-xs transition hover:border-[#FC8019] hover:text-[#FC8019] disabled:opacity-60 cursor-pointer"
                 >
-                  Show More ({remaining} left)
+                  {loadingMore ? 'Loading more…' : `Show More (${remaining} left)`}
                 </button>
               </div>
             )}

@@ -137,7 +137,7 @@ export function CartDrawer({
   selectedCity,
   cart,
   preview,
-  busyDishId,
+  busyDishId: _busyDishId,
   previewLoading,
   placeLoading,
   addresses,
@@ -460,7 +460,6 @@ export function CartDrawer({
               {/* Items */}
               <div className="divide-y divide-slate-100 rounded-2xl border border-slate-200/80 bg-white">
                 {cart.items.map((item) => {
-                  const busy = busyDishId === item.dish_id;
                   return (
                     <div key={item.dish_id} className="flex items-start gap-3 p-3.5">
                       <div className="h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-slate-100">
@@ -490,10 +489,9 @@ export function CartDrawer({
                             <div className="inline-flex h-7 items-center rounded-lg border border-slate-200 bg-slate-50">
                               <button
                                 type="button"
-                                disabled={busy}
                                 onClick={() => onUpdateQty(item.dish_id, item.quantity - 1)}
                                 aria-label={`Decrease ${item.dish.name}`}
-                                className="flex h-full w-6 items-center justify-center text-[#16A34A] hover:bg-emerald-50 rounded-l-lg cursor-pointer disabled:opacity-40"
+                                className="flex h-full w-6 items-center justify-center text-[#16A34A] hover:bg-emerald-50 active:scale-95 rounded-l-lg cursor-pointer transition"
                               >
                                 <Minus className="h-3 w-3" strokeWidth={2.5} />
                               </button>
@@ -502,10 +500,10 @@ export function CartDrawer({
                               </span>
                               <button
                                 type="button"
-                                disabled={busy || item.quantity >= 50}
+                                disabled={item.quantity >= 50}
                                 onClick={() => onUpdateQty(item.dish_id, item.quantity + 1)}
                                 aria-label={`Increase ${item.dish.name}`}
-                                className="flex h-full w-6 items-center justify-center text-[#16A34A] hover:bg-emerald-50 rounded-r-lg cursor-pointer disabled:opacity-40"
+                                className="flex h-full w-6 items-center justify-center text-[#16A34A] hover:bg-emerald-50 active:scale-95 rounded-r-lg cursor-pointer disabled:opacity-40 transition"
                               >
                                 <Plus className="h-3 w-3" strokeWidth={2.5} />
                               </button>
@@ -513,10 +511,9 @@ export function CartDrawer({
 
                             <button
                               type="button"
-                              disabled={busy}
                               onClick={() => onRemove(item.dish_id)}
                               aria-label={`Remove ${item.dish.name}`}
-                              className="rounded-lg p-1 text-slate-400 hover:bg-red-50 hover:text-[#DC2626] cursor-pointer disabled:opacity-40"
+                              className="rounded-lg p-1 text-slate-400 hover:bg-red-50 hover:text-[#DC2626] cursor-pointer transition"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>

@@ -93,13 +93,19 @@ export function App() {
   const [filters, setFilters] = useState<HomeFilters>(DEFAULT_FILTERS);
   const [cuisines, setCuisines] = useState<CuisineSummary[]>([]);
   const [restaurants, setRestaurants] = useState<StorefrontRestaurant[]>([]);
+  const [totalRestaurants, setTotalRestaurants] = useState(0);
+  const [hasMoreRestaurants, setHasMoreRestaurants] = useState(false);
+  const [loadingMoreRestaurants, setLoadingMoreRestaurants] = useState(false);
   const [restaurantsLoading, setRestaurantsLoading] = useState(true);
 
-  // Restaurant menu state
+  // Restaurant menu state + client in-memory cache
   const [activeRestaurantId, setActiveRestaurantId] = useState<string | null>(null);
   const [restaurantDetail, setRestaurantDetail] = useState<RestaurantDetail | null>(null);
   const [menuDishes, setMenuDishes] = useState<MenuDish[]>([]);
   const [menuLoading, setMenuLoading] = useState(false);
+  const menuCacheRef = useRef<Map<string, { restaurant: RestaurantDetail; dishes: MenuDish[] }>>(
+    new Map()
+  );
 
   // Addresses, Wallet, Saved Cards
   const [addresses, setAddresses] = useState<UserAddress[]>([]);
@@ -147,6 +153,39 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const toastTimers = useRef<number[]>([]);
+  // Instant optimistic cart refs (serialized per-dish queue + debounce + version counter)
+  const serverCartRef = useRef<CartSummary | null>(null);
+  const pendingTargetsRef = useRef<Map<string, number>>(new Map());
+  const pendingVersionsRef = useRef<Map<string, number>>(new Map());
+  const flushTimersRef = useRef<Map<string, number>>(new Map());
+  const inFlightRef = useRef<Map<string, boolean>>(new Map());
+  const dishMetaRef = useRef<
+    Map<string, { name: string; price: number; veg_type?: MenuDish['veg_type']; jain_friendly?: boolean; spice_level?: number; allergens?: string[]; prep_minutes?: number; rating?: number; restaurant?: RestaurantDetail }>
+  >(new Map());
+  const cartContextRef = useRef<{
+    couponCode: string | null;
+    paymentMethod: PaymentMethod;
+    addressId: string | null;
+    userBudget: number;
+  }>({ couponCode: null, paymentMethod: 'UPI', addressId: null, userBudget: 1000 });
+  const restaurantsReqIdRef = useRef(0);
+
+  useEffect(() => {
+    cartContextRef.current = {
+      couponCode: appliedCoupon,
+      paymentMethod,
+      addressId: selectedAddressId,
+      userBudget: user?.default_budget ?? 1000,
+    };
+  }, [appliedCoupon, paymentMethod, selectedAddressId, user?.default_budget]);
+
+  useEffect(() => {
+    const timers = flushTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
 
   const pushToast = useCallback((kind: ToastItem['kind'], message: string) => {
     const id = makeId('toast');
@@ -188,8 +227,10 @@ export function App() {
     };
   }, [selectedCity]);
 
-  // Fetch restaurants grid
+  // Fetch paginated restaurants grid (initial 24 summary cards only)
+  const RESTAURANT_PAGE_SIZE = 24;
   const loadRestaurants = useCallback(async () => {
+    const reqId = ++restaurantsReqIdRef.current;
     setRestaurantsLoading(true);
     try {
       const res = await fetchRestaurantsApi(
@@ -205,27 +246,99 @@ export function App() {
           max_eta: filters.maxEta,
           open_only: filters.openOnly,
           sort: filters.sort,
+          limit: RESTAURANT_PAGE_SIZE,
+          offset: 0,
         },
         token
       );
+      if (reqId !== restaurantsReqIdRef.current) return;
       setRestaurants(res.restaurants);
+      setTotalRestaurants(res.total);
+      setHasMoreRestaurants(res.has_more);
     } catch {
-      pushToast('error', 'Could not load restaurants. Please try again.');
+      if (reqId === restaurantsReqIdRef.current) {
+        pushToast('error', 'Could not load restaurants. Please try again.');
+      }
     } finally {
-      setRestaurantsLoading(false);
+      if (reqId === restaurantsReqIdRef.current) {
+        setRestaurantsLoading(false);
+      }
     }
   }, [selectedCity, debouncedQuery, filters, token, pushToast]);
+
+  const loadMoreRestaurants = useCallback(async () => {
+    if (loadingMoreRestaurants || !hasMoreRestaurants) return;
+    setLoadingMoreRestaurants(true);
+    try {
+      const res = await fetchRestaurantsApi(
+        {
+          city: selectedCity,
+          query: debouncedQuery || undefined,
+          cuisine: filters.cuisine || undefined,
+          pure_veg: filters.pureVeg,
+          jain: filters.jain,
+          spicy: filters.spicy,
+          min_rating: filters.minRating,
+          max_price: filters.maxPrice,
+          max_eta: filters.maxEta,
+          open_only: filters.openOnly,
+          sort: filters.sort,
+          limit: RESTAURANT_PAGE_SIZE,
+          offset: restaurants.length,
+        },
+        token
+      );
+      setRestaurants((prev) => {
+        const seen = new Set(prev.map((r) => r.id));
+        const next = [...prev];
+        for (const r of res.restaurants) {
+          if (!seen.has(r.id)) next.push(r);
+        }
+        return next;
+      });
+      setTotalRestaurants(res.total);
+      setHasMoreRestaurants(res.has_more);
+    } catch {
+      pushToast('error', 'Could not load more restaurants.');
+    } finally {
+      setLoadingMoreRestaurants(false);
+    }
+  }, [
+    loadingMoreRestaurants,
+    hasMoreRestaurants,
+    selectedCity,
+    debouncedQuery,
+    filters,
+    restaurants.length,
+    token,
+    pushToast,
+  ]);
 
   useEffect(() => {
     void loadRestaurants();
   }, [loadRestaurants]);
 
-  // Fetch restaurant menu
+  // Fetch restaurant menu (with client in-memory cache so revisiting menus is instant)
   const loadMenu = useCallback(
     async (restaurantId: string, authToken: string | null) => {
+      const profileKey = authToken && user
+        ? `${user.id}:${user.diet}:${user.allergens.join(',')}`
+        : 'anon';
+      const cacheKey = `${restaurantId}:${profileKey}`;
+      const cached = menuCacheRef.current.get(cacheKey);
+      if (cached) {
+        setRestaurantDetail(cached.restaurant);
+        setMenuDishes(cached.dishes);
+        setMenuLoading(false);
+        return;
+      }
       setMenuLoading(true);
       try {
         const res = await fetchRestaurantMenuApi(restaurantId, authToken);
+        menuCacheRef.current.set(cacheKey, {
+          restaurant: res.restaurant,
+          dishes: res.dishes,
+        });
         setRestaurantDetail(res.restaurant);
         setMenuDishes(res.dishes);
       } catch (err) {
@@ -237,7 +350,7 @@ export function App() {
         setMenuLoading(false);
       }
     },
-    [pushToast]
+    [pushToast, user]
   );
 
   // Re-fetch open menu when auth token / user profile updates so compatibility pills stay accurate
@@ -246,6 +359,112 @@ export function App() {
       void loadMenu(activeRestaurantId, token);
     }
   }, [view, activeRestaurantId, token, user?.diet, user?.allergens, loadMenu]);
+
+  // Overlay any in-flight optimistic dish target quantities onto a confirmed server cart
+  const buildProjectedCart = useCallback(
+    (baseCart: CartSummary | null): CartSummary | null => {
+      const pending = pendingTargetsRef.current;
+      if (!baseCart && pending.size === 0) return null;
+
+      const items = [...(baseCart?.items ?? [])].map((i) => ({ ...i }));
+      for (const [dishId, targetQty] of pending.entries()) {
+        const idx = items.findIndex((i) => i.dish_id === dishId);
+        if (targetQty <= 0) {
+          if (idx !== -1) items.splice(idx, 1);
+          continue;
+        }
+        if (idx !== -1) {
+          const existing = items[idx];
+          items[idx] = {
+            ...existing,
+            quantity: targetQty,
+            line_total: existing.dish.price * targetQty,
+          };
+        } else {
+          const meta = dishMetaRef.current.get(dishId);
+          if (meta) {
+            items.push({
+              dish_id: dishId,
+              quantity: targetQty,
+              dish: {
+                id: dishId,
+                name: meta.name,
+                veg_type: meta.veg_type ?? 'veg',
+                jain_friendly: meta.jain_friendly ?? false,
+                spice_level: meta.spice_level ?? 2,
+                allergens: meta.allergens ?? [],
+                price: meta.price,
+                prep_minutes: meta.prep_minutes ?? 20,
+                rating: meta.rating ?? 4.2,
+              },
+              restaurant: {
+                id: meta.restaurant?.id ?? '',
+                name: meta.restaurant?.name ?? 'Restaurant',
+                city: meta.restaurant?.city ?? selectedCity,
+                cuisine: meta.restaurant?.cuisine ?? '',
+                is_open: meta.restaurant?.is_open ?? true,
+              },
+              line_total: meta.price * targetQty,
+              eta_minutes: meta.restaurant?.eta_minutes ?? 30,
+              safe: true,
+              safety_issues: [],
+            });
+          }
+        }
+      }
+
+      const subtotal = items.reduce((s, i) => s + i.line_total, 0);
+      const item_count = items.reduce((s, i) => s + i.quantity, 0);
+      const couponDiscount =
+        items.length === 0 ? 0 : Math.min(baseCart?.pricing.coupon_discount ?? 0, subtotal);
+      const deliveryFee = items.length === 0 ? 0 : subtotal >= 499 ? 0 : 39;
+      const taxable = Math.max(0, subtotal - couponDiscount);
+      const tax = items.length === 0 ? 0 : Math.round(taxable * 0.05);
+      const total = taxable + deliveryFee + tax;
+      const userBudget = cartContextRef.current.userBudget;
+
+      return {
+        items,
+        item_count,
+        restaurant_ids: Array.from(new Set(items.map((i) => i.restaurant.id).filter(Boolean))),
+        pricing: {
+          subtotal,
+          coupon_code: items.length === 0 ? null : baseCart?.pricing.coupon_code ?? null,
+          coupon_discount: couponDiscount,
+          coupon_message: items.length === 0 ? null : baseCart?.pricing.coupon_message ?? null,
+          delivery_fee: deliveryFee,
+          tax,
+          total,
+          exceeds_user_budget: total > userBudget,
+          budget_warning:
+            total > userBudget ? `Total ₹${total} exceeds your budget ₹${userBudget}.` : null,
+          requires_high_value_confirm: total > 2000,
+          high_value_warning:
+            total > 2000
+              ? 'Orders above ₹2,000 require one extra confirmation.'
+              : null,
+        },
+        eta_minutes: items.reduce((m, i) => Math.max(m, i.eta_minutes), 0),
+        safety_status:
+          items.length === 0
+            ? 'EMPTY'
+            : items.some((i) => !i.safe)
+              ? 'BLOCKED'
+              : 'SAFE',
+        safety_issues: items.flatMap((i) => i.safety_issues),
+        cart_hash: baseCart?.cart_hash ?? '',
+      };
+    },
+    [selectedCity]
+  );
+
+  const commitServerCart = useCallback(
+    (nextServerCart: CartSummary) => {
+      serverCartRef.current = nextServerCart;
+      setCart(buildProjectedCart(nextServerCart));
+    },
+    [buildProjectedCart]
+  );
 
   // Data loaders for signed-in user
   const refreshCart = useCallback(
@@ -259,12 +478,12 @@ export function App() {
           paymentMethod: opts?.paymentMethod ?? paymentMethod,
           addressId: opts?.addressId !== undefined ? opts.addressId : selectedAddressId,
         });
-        setCart(res.cart);
+        commitServerCart(res.cart);
       } catch {
         // Ignore silent background refresh errors
       }
     },
-    [appliedCoupon, paymentMethod, selectedAddressId]
+    [appliedCoupon, paymentMethod, selectedAddressId, commitServerCart]
   );
 
   const refreshAddresses = useCallback(async (authToken: string) => {
@@ -313,9 +532,15 @@ export function App() {
     }
   }, []);
 
-  // Load account data when signed in
+  // Load account data in parallel when signed in (never blocks app shell)
   useEffect(() => {
     if (!token) {
+      serverCartRef.current = null;
+      pendingTargetsRef.current.clear();
+      pendingVersionsRef.current.clear();
+      for (const timer of flushTimersRef.current.values()) window.clearTimeout(timer);
+      flushTimersRef.current.clear();
+      inFlightRef.current.clear();
       setCart(null);
       setPreview(null);
       setOrders([]);
@@ -327,11 +552,13 @@ export function App() {
       setAppliedCoupon(null);
       return;
     }
-    void refreshAddresses(token);
-    void refreshWallet(token);
-    void refreshCards(token);
-    void refreshCart(token, { couponCode: null, paymentMethod: 'UPI', addressId: null });
-    void refreshOrders(token, true);
+    void Promise.allSettled([
+      refreshAddresses(token),
+      refreshWallet(token),
+      refreshCards(token),
+      refreshCart(token, { couponCode: null, paymentMethod: 'UPI', addressId: null }),
+      refreshOrders(token, true),
+    ]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
@@ -361,7 +588,7 @@ export function App() {
     }
   }, [appliedCoupon, paymentMethod, token, refreshCart, pushToast]);
 
-  // Deterministic live order polling every 3s while any order is active
+  // Live order polling only while an active order exists AND tab is visible
   const activeOrderCount = useMemo(
     () => orders.filter((o) => o.status !== 'DELIVERED' && o.status !== 'CANCELLED').length,
     [orders]
@@ -369,10 +596,20 @@ export function App() {
 
   useEffect(() => {
     if (!token || activeOrderCount === 0) return;
-    const timer = window.setInterval(() => {
-      void refreshOrders(token, false);
-    }, 3000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (!document.hidden) {
+        void refreshOrders(token, false);
+      }
+    };
+    const timer = window.setInterval(tick, 4000);
+    const onVisibility = () => {
+      if (!document.hidden) void refreshOrders(token, false);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [token, activeOrderCount, refreshOrders]);
 
   // Navigation handlers
@@ -430,6 +667,7 @@ export function App() {
     setAppliedCoupon(null);
     setPaymentMethod('UPI');
     setMessages([]);
+    menuCacheRef.current.clear();
     setSelectedCity('All Cities');
     pushToast('success', 'Signed out.');
   };
@@ -618,63 +856,145 @@ export function App() {
     }
   };
 
-  // Cart mutations (ALL guardrails enforced server-side!)
-  const handleAddDish = async (dishId: string, dishName: string) => {
+  // Instant optimistic cart mutations + serialized per-dish 140ms debounced queue
+  const flushDishQueue = useCallback(
+    async (dishId: string, authToken: string) => {
+      if (inFlightRef.current.get(dishId)) return;
+      const targetQty = pendingTargetsRef.current.get(dishId);
+      if (targetQty === undefined) return;
+      const sentVersion = pendingVersionsRef.current.get(dishId) ?? 0;
+
+      inFlightRef.current.set(dishId, true);
+      const ctx = cartContextRef.current;
+      const cartOpts = {
+        coupon_code: ctx.couponCode,
+        payment_method: ctx.paymentMethod,
+        address_id: ctx.addressId,
+      };
+      const isNewServerItem = !(serverCartRef.current?.items.some((i) => i.dish_id === dishId));
+
+      try {
+        let confirmedCart: CartSummary | null = null;
+        if (targetQty <= 0) {
+          const res = await removeCartItemApi(authToken, dishId, cartOpts);
+          confirmedCart = res.cart;
+        } else if (isNewServerItem) {
+          const res = await addToCartApi(authToken, dishId, targetQty, {
+            ...cartOpts,
+            set_quantity: true,
+          });
+          confirmedCart = res.data.cart;
+        } else {
+          const res = await updateCartItemApi(authToken, dishId, targetQty, cartOpts);
+          confirmedCart = res.data?.cart ?? res.cart ?? null;
+        }
+
+        const latestVersion = pendingVersionsRef.current.get(dishId) ?? 0;
+        if (latestVersion === sentVersion) {
+          pendingTargetsRef.current.delete(dishId);
+        }
+        if (confirmedCart) {
+          serverCartRef.current = confirmedCart;
+          setCart(buildProjectedCart(confirmedCart));
+        }
+      } catch (err) {
+        // Guardrail rejection or server error: revert ONLY this failing dish immediately
+        pendingTargetsRef.current.delete(dishId);
+        const oldTimer = flushTimersRef.current.get(dishId);
+        if (oldTimer) {
+          window.clearTimeout(oldTimer);
+          flushTimersRef.current.delete(dishId);
+        }
+        setCart(buildProjectedCart(serverCartRef.current));
+        const msg =
+          err instanceof ApiError
+            ? err.message
+            : 'Blocked by safety check — could not update dish.';
+        pushToast('error', msg);
+      } finally {
+        inFlightRef.current.set(dishId, false);
+        const latestVersion = pendingVersionsRef.current.get(dishId) ?? 0;
+        if (pendingTargetsRef.current.has(dishId) && latestVersion !== sentVersion) {
+          void flushDishQueue(dishId, authToken);
+        } else {
+          setCartBusyId((prev) => (prev === dishId ? null : prev));
+        }
+      }
+    },
+    [buildProjectedCart, pushToast]
+  );
+
+  const queueDishTarget = useCallback(
+    (dishId: string, nextQty: number, authToken: string) => {
+      const clampedQty = Math.max(0, Math.min(50, nextQty));
+      const nextVersion = (pendingVersionsRef.current.get(dishId) ?? 0) + 1;
+      pendingVersionsRef.current.set(dishId, nextVersion);
+      pendingTargetsRef.current.set(dishId, clampedQty);
+      setPreview(null);
+      // Same-frame optimistic UI update (0ms perceived delay)
+      setCart(buildProjectedCart(serverCartRef.current));
+
+      const existingTimer = flushTimersRef.current.get(dishId);
+      if (existingTimer) window.clearTimeout(existingTimer);
+      const timer = window.setTimeout(() => {
+        flushTimersRef.current.delete(dishId);
+        void flushDishQueue(dishId, authToken);
+      }, 140);
+      flushTimersRef.current.set(dishId, timer);
+    },
+    [buildProjectedCart, flushDishQueue]
+  );
+
+  const getCurrentDisplayedQty = useCallback((dishId: string): number => {
+    const pending = pendingTargetsRef.current.get(dishId);
+    if (pending !== undefined) return pending;
+    return serverCartRef.current?.items.find((i) => i.dish_id === dishId)?.quantity ?? 0;
+  }, []);
+
+  const handleAddDish = (
+    dishId: string,
+    dishName: string,
+    meta?: {
+      price?: number;
+      veg_type?: MenuDish['veg_type'];
+      jain_friendly?: boolean;
+      spice_level?: number;
+      allergens?: string[];
+      prep_minutes?: number;
+      rating?: number;
+      restaurant?: RestaurantDetail;
+    }
+  ) => {
     if (!token || !user) {
       pushToast('warning', 'Sign in to add dishes to your cart.');
       setAuthOpen(true);
       return;
     }
-    setCartBusyId(dishId);
-    try {
-      await addToCartApi(token, dishId, 1);
-      setPreview(null);
-      await refreshCart(token);
-      pushToast('success', `Added ${dishName} to cart`);
-    } catch (err) {
-      const msg =
-        err instanceof ApiError
-          ? err.message
-          : 'Blocked by safety check — could not add dish.';
-      pushToast('error', msg);
-    } finally {
-      setCartBusyId(null);
+    if (meta?.price !== undefined) {
+      dishMetaRef.current.set(dishId, {
+        name: dishName,
+        price: meta.price,
+        veg_type: meta.veg_type,
+        jain_friendly: meta.jain_friendly,
+        spice_level: meta.spice_level,
+        allergens: meta.allergens,
+        prep_minutes: meta.prep_minutes,
+        rating: meta.rating,
+        restaurant: meta.restaurant,
+      });
     }
+    const nextQty = getCurrentDisplayedQty(dishId) + 1;
+    queueDishTarget(dishId, nextQty, token);
   };
 
-  const handleUpdateQty = async (dishId: string, quantity: number) => {
+  const handleUpdateQty = (dishId: string, quantity: number) => {
     if (!token) return;
-    setCartBusyId(dishId);
-    try {
-      if (quantity <= 0) {
-        await removeCartItemApi(token, dishId);
-      } else {
-        await updateCartItemApi(token, dishId, quantity);
-      }
-      setPreview(null);
-      await refreshCart(token);
-    } catch (err) {
-      pushToast(
-        'error',
-        err instanceof ApiError ? err.message : 'Could not update cart item.'
-      );
-    } finally {
-      setCartBusyId(null);
-    }
+    queueDishTarget(dishId, quantity, token);
   };
 
-  const handleRemoveCartItem = async (dishId: string) => {
+  const handleRemoveCartItem = (dishId: string) => {
     if (!token) return;
-    setCartBusyId(dishId);
-    try {
-      await removeCartItemApi(token, dishId);
-      setPreview(null);
-      await refreshCart(token);
-    } catch {
-      pushToast('error', 'Could not remove item.');
-    } finally {
-      setCartBusyId(null);
-    }
+    queueDishTarget(dishId, 0, token);
   };
 
   // 2-step checkout
@@ -716,6 +1036,10 @@ export function App() {
         address_id: selectedAddressId ?? undefined,
         coupon_code: appliedCoupon,
       });
+      pendingTargetsRef.current.clear();
+      pendingVersionsRef.current.clear();
+      for (const timer of flushTimersRef.current.values()) window.clearTimeout(timer);
+      flushTimersRef.current.clear();
       setPreview(null);
       setAppliedCoupon(null);
       setCartOpen(false);
@@ -963,7 +1287,14 @@ export function App() {
   };
 
   const handleQuickAddFromGenie = (dish: RecommendedDishCard) => {
-    void handleAddDish(dish.id, dish.name);
+    handleAddDish(dish.id, dish.name, {
+      price: dish.price,
+      veg_type: dish.veg_type,
+      jain_friendly: dish.jain_friendly,
+      spice_level: dish.spice_level,
+      allergens: dish.allergens,
+      rating: dish.rating,
+    });
   };
 
   const latestAssistantPreview = useMemo(() => {
@@ -1007,6 +1338,9 @@ export function App() {
             selectedCity={selectedCity}
             cuisines={cuisines}
             restaurants={restaurants}
+            totalRestaurants={totalRestaurants}
+            hasMore={hasMoreRestaurants}
+            loadingMore={loadingMoreRestaurants}
             loading={restaurantsLoading}
             searchQuery={debouncedQuery}
             filters={filters}
@@ -1016,6 +1350,7 @@ export function App() {
               setSearchQuery('');
               setDebouncedQuery('');
             }}
+            onLoadMore={() => void loadMoreRestaurants()}
             onSelectRestaurant={handleSelectRestaurant}
             onOpenGenie={handleOpenGenie}
             imageRetryKey={imageRetryKey}
@@ -1031,8 +1366,19 @@ export function App() {
             cart={cart}
             cartBusyId={cartBusyId}
             onBack={handleGoHome}
-            onAdd={(dish) => void handleAddDish(dish.id, dish.name)}
-            onUpdateQty={(dishId, qty) => void handleUpdateQty(dishId, qty)}
+            onAdd={(dish) =>
+              handleAddDish(dish.id, dish.name, {
+                price: dish.price,
+                veg_type: dish.veg_type,
+                jain_friendly: dish.jain_friendly,
+                spice_level: dish.spice_level,
+                allergens: dish.allergens,
+                prep_minutes: dish.prep_minutes,
+                rating: dish.rating,
+                restaurant: restaurantDetail,
+              })
+            }
+            onUpdateQty={(dishId, qty) => handleUpdateQty(dishId, qty)}
             imageRetryKey={imageRetryKey}
           />
         )}

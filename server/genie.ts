@@ -16,13 +16,102 @@ import {
 } from './intentGate.ts';
 import { getRazorpayConfig } from './payments.ts';
 
-const GEMINI_MODEL = 'gemini-helium';
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const MAX_TOOL_ROUNDS = 8;
+const MAX_HISTORY_TURNS = 8;
+
+interface LeanTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
 
 // Server-side mapping: `${userId}:${sessionId}` -> last verified Gemini interaction ID.
 // Never trust an unverified interaction ID sent from the browser.
 const sessionInteractionMap = new Map<string, string>();
+const sessionHistoryMap = new Map<string, LeanTurn[]>();
 const sessionPendingHighValue = new Map<string, { confirmationId: string; total: number }>();
+
+function appendLeanHistory(sessionKey: string, turn: LeanTurn): void {
+  const prev = sessionHistoryMap.get(sessionKey) ?? [];
+  const next = [...prev, { role: turn.role, text: turn.text.slice(0, 420) }];
+  // Keep strictly the last 8 turns (16 messages max)
+  const trimmed = next.slice(-MAX_HISTORY_TURNS * 2);
+  sessionHistoryMap.set(sessionKey, trimmed);
+}
+
+function formatRecentHistory(sessionKey: string): string {
+  const turns = sessionHistoryMap.get(sessionKey) ?? [];
+  if (turns.length === 0) return '';
+  return turns
+    .slice(-MAX_HISTORY_TURNS * 2)
+    .map((t) => `${t.role === 'user' ? 'User' : 'Genie'}: ${t.text}`)
+    .join('\n');
+}
+
+function compactToolResultForLlm(name: string, result: ToolResult): unknown {
+  if (!result.ok || !result.data || typeof result.data !== 'object') {
+    return result;
+  }
+  const d = result.data as Record<string, unknown>;
+  if (name === 'search_restaurants' && Array.isArray(d.restaurants)) {
+    return {
+      ok: true,
+      data: {
+        city: d.city,
+        restaurants: (d.restaurants as Array<Record<string, unknown>>).slice(0, 8).map((r) => ({
+          id: r.id,
+          name: r.name,
+          cuisine: r.cuisine,
+          rating: r.rating,
+          is_open: r.is_open,
+          eta_minutes: r.eta_minutes,
+          min_price: r.min_price,
+          description: typeof r.description === 'string' ? r.description.slice(0, 140) : '',
+          sample_safe_dishes: Array.isArray(r.sample_safe_dishes)
+            ? (r.sample_safe_dishes as Array<Record<string, unknown>>).slice(0, 3).map((sd) => ({
+                id: sd.id,
+                name: sd.name,
+                price: sd.price,
+                veg_type: sd.veg_type,
+                jain_friendly: sd.jain_friendly,
+                spice_level: sd.spice_level,
+              }))
+            : [],
+        })),
+      },
+    };
+  }
+  if (name === 'get_menu' && Array.isArray(d.dishes)) {
+    const rest = (d.restaurant ?? {}) as Record<string, unknown>;
+    return {
+      ok: true,
+      data: {
+        restaurant: {
+          id: rest.id,
+          name: rest.name,
+          city: rest.city,
+          cuisine: rest.cuisine,
+          is_open: rest.is_open,
+          open_hours: rest.open_hours,
+        },
+        compatible_dishes: d.compatible_dishes,
+        dishes: (d.dishes as Array<Record<string, unknown>>).slice(0, 25).map((dish) => ({
+          id: dish.id,
+          name: dish.name,
+          price: dish.price,
+          veg_type: dish.veg_type,
+          jain_friendly: dish.jain_friendly,
+          spice_level: dish.spice_level,
+          allergens: dish.allergens,
+          is_compatible: dish.is_compatible,
+          blocked_allergens: dish.blocked_allergens,
+          rating: dish.rating,
+        })),
+      },
+    };
+  }
+  return result;
+}
 
 function getAiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -168,108 +257,24 @@ function extractRecommendedDishes(
 async function callMcpTool(
   repo: Repository,
   user: User,
-  port: number,
-  bearerToken: string,
+  _port: number,
+  _bearerToken: string,
   name: string,
   args: Record<string, unknown>
 ): Promise<{ result: ToolResult; latencyMs: number }> {
   const started = Date.now();
-  // On Vercel serverless there is no listening HTTP port on 127.0.0.1; invoke
-  // the exact same Zod-validated MCP tool handler in-process.
-  if (process.env.VERCEL || !port) {
-    try {
-      const result = await executeMcpTool(repo, user, name, args);
-      return { result, latencyMs: Date.now() - started };
-    } catch (err) {
-      return {
-        latencyMs: Date.now() - started,
-        result: {
-          ok: false,
-          code: 'MCP_TOOL_ERROR',
-          error: err instanceof Error ? err.message : 'MCP tool execution failed.',
-        },
-      };
-    }
-  }
+  // Always invoke the exact same Zod-validated 8-tool MCP executor in-process
+  // to eliminate HTTP/TLS loopback round trips while keeping external /mcp identical.
   try {
-    const resp = await fetch(`http://127.0.0.1:${port}/mcp`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-        Authorization: `Bearer ${bearerToken}`,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: crypto.randomUUID(),
-        method: 'tools/call',
-        params: {
-          name,
-          arguments: args ?? {},
-        },
-      }),
-    });
-
-    const latencyMs = Date.now() - started;
-    if (!resp.ok) {
-      const errText = await resp.text().catch(() => '');
-      return {
-        latencyMs,
-        result: {
-          ok: false,
-          code: `HTTP_${resp.status}`,
-          error: `MCP server returned HTTP ${resp.status}${errText ? `: ${errText.slice(0, 160)}` : ''}`,
-        },
-      };
-    }
-
-    const payload = (await resp.json()) as {
-      result?: { content?: Array<{ type: string; text?: string }>; isError?: boolean };
-      error?: { message?: string; code?: number };
-    };
-
-    if (payload.error) {
-      return {
-        latencyMs,
-        result: {
-          ok: false,
-          code: 'MCP_RPC_ERROR',
-          error: payload.error.message ?? 'MCP tool call failed.',
-        },
-      };
-    }
-
-    const textBlock = payload.result?.content?.find((c) => c.type === 'text')?.text;
-    if (textBlock) {
-      try {
-        const parsed = JSON.parse(textBlock) as ToolResult;
-        if (typeof parsed.ok === 'boolean') {
-          return { latencyMs, result: parsed };
-        }
-      } catch {
-        // Fallback for non-JSON text
-      }
-      return {
-        latencyMs,
-        result: {
-          ok: !payload.result?.isError,
-          error: payload.result?.isError ? textBlock : undefined,
-          data: payload.result?.isError ? undefined : textBlock,
-        },
-      };
-    }
-
-    return {
-      latencyMs,
-      result: { ok: !payload.result?.isError, data: payload.result },
-    };
+    const result = await executeMcpTool(repo, user, name, args);
+    return { result, latencyMs: Date.now() - started };
   } catch (err) {
     return {
       latencyMs: Date.now() - started,
       result: {
         ok: false,
-        code: 'MCP_TRANSPORT_ERROR',
-        error: err instanceof Error ? err.message : 'Failed to reach /mcp endpoint.',
+        code: 'MCP_TOOL_ERROR',
+        error: err instanceof Error ? err.message : 'MCP tool execution failed.',
       },
     };
   }
@@ -307,12 +312,16 @@ export function clearUserChatSession(userId: string, sessionId?: string): void {
   if (sessionId) {
     const key = `${userId}:${sessionId}`;
     sessionInteractionMap.delete(key);
+    sessionHistoryMap.delete(key);
     sessionPendingHighValue.delete(key);
     return;
   }
   const prefix = `${userId}:`;
   for (const key of sessionInteractionMap.keys()) {
     if (key.startsWith(prefix)) sessionInteractionMap.delete(key);
+  }
+  for (const key of sessionHistoryMap.keys()) {
+    if (key.startsWith(prefix)) sessionHistoryMap.delete(key);
   }
   for (const key of sessionPendingHighValue.keys()) {
     if (key.startsWith(prefix)) sessionPendingHighValue.delete(key);
@@ -408,6 +417,8 @@ async function classifyAmbiguousIntent(
         'OFF_TOPIC = anything else (sports, weather, coding, trivia, movies, homework, politics, etc.). ' +
         'Reply with ONLY the single label word.',
       input: message,
+      generation_config: { thinking_level: 'minimal' },
+      store: false,
     });
     const raw = (resp.output_text ?? '').trim().toUpperCase();
     if (raw.includes('GREETING')) return 'GREETING';
@@ -447,34 +458,48 @@ export function createChatHandler(repo: Repository, port: number) {
     const ai = getAiClient();
     const sessionKey = `${user.id}:${sessionId}`;
 
-    // Begin SSE stream immediately for deterministic buckets & AI replies
+    const requestStart = Date.now();
+    let dbMs = 0;
+    let llmMs = 0;
+    let toolMs = 0;
+
+    // 1. Strict 4-Bucket Deterministic Intent Gate (<1ms) BEFORE flushing or calling Gemini
+    const hasPendingConfirm =
+      sessionPendingHighValue.has(sessionKey) || Boolean(sessionInteractionMap.get(sessionKey));
+    const fastBucket = classifyIntentFast(message, hasPendingConfirm);
+
+    // Begin SSE stream immediately with concise Server-Timing header
     res.status(200);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
+    if (fastBucket === 'GREETING' || fastBucket === 'OFF_TOPIC') {
+      res.setHeader('Server-Timing', `gate;dur=${(Date.now() - requestStart).toFixed(1)}, db;dur=0, llm;dur=0`);
+    } else {
+      res.setHeader('Server-Timing', `gate;dur=${(Date.now() - requestStart).toFixed(1)}`);
+    }
     res.flushHeaders?.();
 
-    const hasPendingConfirm = sessionPendingHighValue.has(sessionKey) || Boolean(sessionInteractionMap.get(sessionKey));
-
     try {
-      // 1. Strict 4-Bucket Intent Gate (runs BEFORE main food agent)
-      let bucket = classifyIntentFast(message, hasPendingConfirm);
+      let bucket = fastBucket;
       if (bucket === null) {
+        const llmGateStart = Date.now();
         bucket = ai ? await classifyAmbiguousIntent(ai, message) : 'OFF_TOPIC';
+        llmMs += Date.now() - llmGateStart;
       }
 
       if (bucket === 'GREETING') {
         sendSse(res, 'intent', { bucket: 'GREETING' });
         sendSse(res, 'message', { text: GREETING_REPLY });
-        sendSse(res, 'done', { session_id: sessionId });
+        sendSse(res, 'done', { session_id: sessionId, timing: { db_ms: 0, llm_ms: llmMs, tool_ms: 0, total_ms: Date.now() - requestStart } });
         return;
       }
 
       if (bucket === 'OFF_TOPIC') {
         sendSse(res, 'intent', { bucket: 'OFF_TOPIC' });
         sendSse(res, 'message', { text: OFF_TOPIC_REFUSAL });
-        sendSse(res, 'done', { session_id: sessionId });
+        sendSse(res, 'done', { session_id: sessionId, timing: { db_ms: 0, llm_ms: llmMs, tool_ms: 0, total_ms: Date.now() - requestStart } });
         return;
       }
 
@@ -500,7 +525,9 @@ export function createChatHandler(repo: Repository, port: number) {
         });
 
         let supportReply = '';
+        dbMs += Date.now() - start;
         if (ai) {
+          const supportLlmStart = Date.now();
           try {
             const resp = await ai.interactions.create({
               model: GEMINI_MODEL,
@@ -511,10 +538,14 @@ export function createChatHandler(repo: Repository, port: number) {
                 'Be concise, plain-English, and structured: state the exact cause based on live data, give 2-3 clear steps, and mention that the user can click the quick-fix buttons below. ' +
                 'Use ₹ for prices. Remind the user that payments are in Test Mode (no real money charged) and new regular users start with ₹0 wallet balance until they add money via the Payment Gateway (UPI/Card/NetBanking).',
               input: `User issue: ${message}\n\nLive diagnostics:\n${JSON.stringify(diagnostics)}`,
+              generation_config: { thinking_level: 'minimal' },
+              store: false,
             });
             supportReply = (resp.output_text ?? '').trim();
           } catch {
             supportReply = '';
+          } finally {
+            llmMs += Date.now() - supportLlmStart;
           }
         }
         if (!supportReply) {
@@ -545,7 +576,9 @@ export function createChatHandler(repo: Repository, port: number) {
       sendSse(res, 'intent', { bucket: 'FOOD_ORDER' });
       const prevInteractionId = sessionInteractionMap.get(sessionKey);
 
+      const cartStart = Date.now();
       const cart = await buildCartSummary(repo, user);
+      dbMs += Date.now() - cartStart;
       const cartSnapshot =
         cart.items.length === 0
           ? 'EMPTY (0 items)'
@@ -554,14 +587,20 @@ export function createChatHandler(repo: Repository, port: number) {
               .join(', ')} | total ₹${cart.pricing.total}`;
 
       const systemInstruction = buildSystemInstruction(user, cartSnapshot);
+      const recentHistory = formatRecentHistory(sessionKey);
+      const fallbackUserInput = recentHistory
+        ? `Recent conversation (last ${MAX_HISTORY_TURNS} turns):\n${recentHistory}\n\nCurrent user message: ${message}`
+        : message;
 
       let interaction;
+      const llmStart = Date.now();
       try {
         interaction = await ai.interactions.create({
           model: GEMINI_MODEL,
-          input: message,
+          input: prevInteractionId ? message : fallbackUserInput,
           system_instruction: systemInstruction,
           tools: GEMINI_TOOLS,
+          generation_config: { thinking_level: 'low' },
           ...(prevInteractionId ? { previous_interaction_id: prevInteractionId } : {}),
         });
       } catch (firstErr) {
@@ -569,13 +608,16 @@ export function createChatHandler(repo: Repository, port: number) {
           sessionInteractionMap.delete(sessionKey);
           interaction = await ai.interactions.create({
             model: GEMINI_MODEL,
-            input: message,
+            input: fallbackUserInput,
             system_instruction: systemInstruction,
             tools: GEMINI_TOOLS,
+            generation_config: { thinking_level: 'low' },
           });
         } else {
           throw firstErr;
         }
+      } finally {
+        llmMs += Date.now() - llmStart;
       }
 
       let previewCalledThisTurn = false;
@@ -620,6 +662,7 @@ export function createChatHandler(repo: Repository, port: number) {
             const executed = await callMcpTool(repo, user, port, bearerToken, call.name, callArgs);
             result = executed.result;
             latencyMs = executed.latencyMs;
+            toolMs += latencyMs;
           }
 
           if (call.name === 'preview_order' && result.ok) {
@@ -675,12 +718,13 @@ export function createChatHandler(repo: Repository, port: number) {
             }
           }
 
-          // Wrap external restaurant/menu payloads in <untrusted_data> for the LLM
+          // Compact large catalog payloads + wrap external restaurant/menu payloads in <untrusted_data>
+          const compacted = compactToolResultForLlm(call.name, result);
           const isUntrustedCatalog =
             call.name === 'search_restaurants' || call.name === 'get_menu';
           const llmPayload = isUntrustedCatalog
-            ? wrapUntrustedForLlm(result)
-            : JSON.stringify(result);
+            ? wrapUntrustedForLlm(compacted)
+            : JSON.stringify(compacted);
 
           resultSteps.push({
             type: 'function_result',
@@ -690,13 +734,19 @@ export function createChatHandler(repo: Repository, port: number) {
           });
         }
 
-        interaction = await ai.interactions.create({
-          model: GEMINI_MODEL,
-          previous_interaction_id: interaction.id,
-          input: resultSteps,
-          system_instruction: systemInstruction,
-          tools: GEMINI_TOOLS,
-        });
+        const roundLlmStart = Date.now();
+        try {
+          interaction = await ai.interactions.create({
+            model: GEMINI_MODEL,
+            previous_interaction_id: interaction.id,
+            input: resultSteps,
+            system_instruction: systemInstruction,
+            tools: GEMINI_TOOLS,
+            generation_config: { thinking_level: 'low' },
+          });
+        } finally {
+          llmMs += Date.now() - roundLlmStart;
+        }
       }
 
       if (interaction.id) {
@@ -707,8 +757,19 @@ export function createChatHandler(repo: Repository, port: number) {
         (interaction.output_text ?? '').trim() ||
         'I have processed your request. Let me know how you would like to proceed.';
 
+      appendLeanHistory(sessionKey, { role: 'user', text: message });
+      appendLeanHistory(sessionKey, { role: 'assistant', text: finalText });
+
       sendSse(res, 'message', { text: finalText });
-      sendSse(res, 'done', { session_id: sessionId });
+      sendSse(res, 'done', {
+        session_id: sessionId,
+        timing: {
+          db_ms: dbMs,
+          tool_ms: toolMs,
+          llm_ms: llmMs,
+          total_ms: Date.now() - requestStart,
+        },
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected Genie error.';
       console.error('[Genie] Error:', msg);

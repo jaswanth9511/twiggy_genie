@@ -127,6 +127,11 @@ export type VerifyOtpResult =
   | { ok: true }
   | { ok: false; code: 'OTP_NOT_FOUND' | 'OTP_EXPIRED' | 'OTP_INVALID' | 'OTP_MAX_ATTEMPTS' };
 
+export interface JoinedCartItem extends CartItemRow {
+  dish: Dish;
+  restaurant: Restaurant;
+}
+
 export interface Repository {
   readonly backend: 'postgres' | 'sqlite' | 'json';
   init(): Promise<void>;
@@ -188,10 +193,13 @@ export interface Repository {
   listDishesByRestaurant(restaurantId: string): Promise<Dish[]>;
   listAllDishes(): Promise<Dish[]>;
   getDishById(id: string): Promise<Dish | null>;
+  getDishWithRestaurant(id: string): Promise<{ dish: Dish; restaurant: Restaurant } | null>;
+  countRestaurants(): Promise<number>;
   seedCatalog(restaurants: Restaurant[], dishes: Dish[]): Promise<void>;
 
   // Cart (strictly scoped by user_id)
   getCartItems(userId: string): Promise<CartItemRow[]>;
+  getCartItemsJoined(userId: string): Promise<JoinedCartItem[]>;
   upsertCartItem(userId: string, dishId: string, quantity: number, mode: 'add' | 'set'): Promise<void>;
   removeCartItem(userId: string, dishId: string): Promise<void>;
   clearCart(userId: string): Promise<void>;
@@ -372,7 +380,11 @@ class PostgresRepository implements Repository {
           EXISTS (
             SELECT 1 FROM information_schema.columns
             WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'payment_label'
-          ) AS has_payment_label
+          ) AS has_payment_label,
+          to_regclass('public.idx_restaurants_cuisine') IS NOT NULL AS has_idx_cuisine,
+          to_regclass('public.idx_dishes_veg_type') IS NOT NULL AS has_idx_veg,
+          to_regclass('public.idx_cart_items_user_id') IS NOT NULL AS has_idx_cart,
+          to_regclass('public.idx_orders_user_placed_at') IS NOT NULL AS has_idx_orders_placed
       `);
       const row = check.rows[0];
       if (
@@ -383,7 +395,11 @@ class PostgresRepository implements Repository {
         row?.has_otp &&
         row?.has_wallet_col &&
         row?.has_payment_ref &&
-        row?.has_payment_label
+        row?.has_payment_label &&
+        row?.has_idx_cuisine &&
+        row?.has_idx_veg &&
+        row?.has_idx_cart &&
+        row?.has_idx_orders_placed
       ) {
         return;
       }
@@ -505,6 +521,7 @@ class PostgresRepository implements Repository {
         price_band INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_restaurants_city ON restaurants(city);
+      CREATE INDEX IF NOT EXISTS idx_restaurants_cuisine ON restaurants(cuisine);
 
       CREATE TABLE IF NOT EXISTS dishes (
         id TEXT PRIMARY KEY,
@@ -519,6 +536,7 @@ class PostgresRepository implements Repository {
         rating DOUBLE PRECISION NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_dishes_restaurant_id ON dishes(restaurant_id);
+      CREATE INDEX IF NOT EXISTS idx_dishes_veg_type ON dishes(veg_type);
 
       CREATE TABLE IF NOT EXISTS cart_items (
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -527,6 +545,7 @@ class PostgresRepository implements Repository {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (user_id, dish_id)
       );
+      CREATE INDEX IF NOT EXISTS idx_cart_items_user_id ON cart_items(user_id);
 
       CREATE TABLE IF NOT EXISTS order_confirmations (
         id TEXT PRIMARY KEY,
@@ -567,6 +586,7 @@ class PostgresRepository implements Repository {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'PAID';
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_label TEXT NOT NULL DEFAULT 'UPI';
       CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
+      CREATE INDEX IF NOT EXISTS idx_orders_user_placed_at ON orders(user_id, placed_at DESC);
     `);
   }
 
@@ -1286,19 +1306,72 @@ class PostgresRepository implements Repository {
     return res.rows[0] ? this.mapDish(res.rows[0]) : null;
   }
 
-  async seedCatalog(restaurants: Restaurant[], dishes: Dish[]): Promise<void> {
+  async getDishWithRestaurant(
+    id: string
+  ): Promise<{ dish: Dish; restaurant: Restaurant } | null> {
     const pool = await this.getPool();
-    const countRes = await pool.query(`
-      SELECT
-        (SELECT COUNT(*)::int FROM restaurants) AS rc,
-        (SELECT COUNT(*)::int FROM dishes) AS dc
-    `);
-    if (countRes.rows[0].rc >= restaurants.length && countRes.rows[0].dc >= dishes.length) {
+    const res = await pool.query(
+      `SELECT
+        d.id AS d_id, d.restaurant_id AS d_restaurant_id, d.name AS d_name,
+        d.veg_type AS d_veg_type, d.jain_friendly AS d_jain_friendly,
+        d.spice_level AS d_spice_level, d.allergens AS d_allergens,
+        d.price AS d_price, d.prep_minutes AS d_prep_minutes, d.rating AS d_rating,
+        r.id AS r_id, r.name AS r_name, r.city AS r_city, r.cuisine AS r_cuisine,
+        r.description AS r_description, r.lat AS r_lat, r.lng AS r_lng,
+        r.rating AS r_rating, r.open_hours AS r_open_hours, r.is_open AS r_is_open,
+        r.price_band AS r_price_band
+       FROM dishes d
+       INNER JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE UPPER(d.id) = UPPER($1)
+       LIMIT 1`,
+      [id.trim()]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      dish: this.mapDish({
+        id: row.d_id,
+        restaurant_id: row.d_restaurant_id,
+        name: row.d_name,
+        veg_type: row.d_veg_type,
+        jain_friendly: row.d_jain_friendly,
+        spice_level: row.d_spice_level,
+        allergens: row.d_allergens,
+        price: row.d_price,
+        prep_minutes: row.d_prep_minutes,
+        rating: row.d_rating,
+      }),
+      restaurant: this.mapRestaurant({
+        id: row.r_id,
+        name: row.r_name,
+        city: row.r_city,
+        cuisine: row.r_cuisine,
+        description: row.r_description,
+        lat: row.r_lat,
+        lng: row.r_lng,
+        rating: row.r_rating,
+        open_hours: row.r_open_hours,
+        is_open: row.r_is_open,
+        price_band: row.r_price_band,
+      }),
+    };
+  }
+
+  async countRestaurants(): Promise<number> {
+    const pool = await this.getPool();
+    const res = await pool.query('SELECT COUNT(*)::int AS rc FROM restaurants');
+    return Number(res.rows[0]?.rc ?? 0);
+  }
+
+  async seedCatalog(restaurants: Restaurant[], dishes: Dish[]): Promise<void> {
+    const rc = await this.countRestaurants();
+    if (rc >= restaurants.length) {
       return;
     }
 
     const RESTAURANT_BATCH = 100;
     const DISH_BATCH = 250;
+    const pool = await this.getPool();
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -1376,6 +1449,59 @@ class PostgresRepository implements Repository {
       dish_id: String(r.dish_id),
       quantity: Number(r.quantity),
       updated_at: new Date(String(r.updated_at)).toISOString(),
+    }));
+  }
+
+  async getCartItemsJoined(userId: string): Promise<JoinedCartItem[]> {
+    const pool = await this.getPool();
+    const res = await pool.query(
+      `SELECT
+        c.user_id AS c_user_id, c.dish_id AS c_dish_id, c.quantity AS c_quantity, c.updated_at AS c_updated_at,
+        d.id AS d_id, d.restaurant_id AS d_restaurant_id, d.name AS d_name,
+        d.veg_type AS d_veg_type, d.jain_friendly AS d_jain_friendly,
+        d.spice_level AS d_spice_level, d.allergens AS d_allergens,
+        d.price AS d_price, d.prep_minutes AS d_prep_minutes, d.rating AS d_rating,
+        r.id AS r_id, r.name AS r_name, r.city AS r_city, r.cuisine AS r_cuisine,
+        r.description AS r_description, r.lat AS r_lat, r.lng AS r_lng,
+        r.rating AS r_rating, r.open_hours AS r_open_hours, r.is_open AS r_is_open,
+        r.price_band AS r_price_band
+       FROM cart_items c
+       INNER JOIN dishes d ON d.id = c.dish_id
+       INNER JOIN restaurants r ON r.id = d.restaurant_id
+       WHERE c.user_id = $1
+       ORDER BY c.dish_id ASC`,
+      [userId]
+    );
+    return res.rows.map((row) => ({
+      user_id: String(row.c_user_id),
+      dish_id: String(row.c_dish_id),
+      quantity: Number(row.c_quantity),
+      updated_at: new Date(String(row.c_updated_at)).toISOString(),
+      dish: this.mapDish({
+        id: row.d_id,
+        restaurant_id: row.d_restaurant_id,
+        name: row.d_name,
+        veg_type: row.d_veg_type,
+        jain_friendly: row.d_jain_friendly,
+        spice_level: row.d_spice_level,
+        allergens: row.d_allergens,
+        price: row.d_price,
+        prep_minutes: row.d_prep_minutes,
+        rating: row.d_rating,
+      }),
+      restaurant: this.mapRestaurant({
+        id: row.r_id,
+        name: row.r_name,
+        city: row.r_city,
+        cuisine: row.r_cuisine,
+        description: row.r_description,
+        lat: row.r_lat,
+        lng: row.r_lng,
+        rating: row.r_rating,
+        open_hours: row.r_open_hours,
+        is_open: row.r_is_open,
+        price_band: row.r_price_band,
+      }),
     }));
   }
 
@@ -1768,6 +1894,7 @@ class SqliteRepository implements Repository {
         price_band INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_restaurants_city ON restaurants(city);
+      CREATE INDEX IF NOT EXISTS idx_restaurants_cuisine ON restaurants(cuisine);
 
       CREATE TABLE IF NOT EXISTS dishes (
         id TEXT PRIMARY KEY,
@@ -1782,6 +1909,7 @@ class SqliteRepository implements Repository {
         rating REAL NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_dishes_restaurant_id ON dishes(restaurant_id);
+      CREATE INDEX IF NOT EXISTS idx_dishes_veg_type ON dishes(veg_type);
 
       CREATE TABLE IF NOT EXISTS cart_items (
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1790,6 +1918,7 @@ class SqliteRepository implements Repository {
         updated_at TEXT NOT NULL,
         PRIMARY KEY (user_id, dish_id)
       );
+      CREATE INDEX IF NOT EXISTS idx_cart_items_user_id ON cart_items(user_id);
 
       CREATE TABLE IF NOT EXISTS order_confirmations (
         id TEXT PRIMARY KEY,
@@ -1824,6 +1953,7 @@ class SqliteRepository implements Repository {
         cancelled_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
+      CREATE INDEX IF NOT EXISTS idx_orders_user_placed_at ON orders(user_id, placed_at DESC);
     `);
 
     this.ensureColumn('users', 'phone', 'TEXT');
@@ -2489,11 +2619,63 @@ class SqliteRepository implements Repository {
     return row ? this.mapDish(row) : null;
   }
 
+  async getDishWithRestaurant(
+    id: string
+  ): Promise<{ dish: Dish; restaurant: Restaurant } | null> {
+    const row = this.db
+      .prepare(
+        `SELECT
+          d.id AS d_id, d.restaurant_id AS d_restaurant_id, d.name AS d_name,
+          d.veg_type AS d_veg_type, d.jain_friendly AS d_jain_friendly,
+          d.spice_level AS d_spice_level, d.allergens AS d_allergens,
+          d.price AS d_price, d.prep_minutes AS d_prep_minutes, d.rating AS d_rating,
+          r.id AS r_id, r.name AS r_name, r.city AS r_city, r.cuisine AS r_cuisine,
+          r.description AS r_description, r.lat AS r_lat, r.lng AS r_lng,
+          r.rating AS r_rating, r.open_hours AS r_open_hours, r.is_open AS r_is_open,
+          r.price_band AS r_price_band
+         FROM dishes d
+         INNER JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE UPPER(d.id) = UPPER(?)
+         LIMIT 1`
+      )
+      .get(id.trim()) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      dish: this.mapDish({
+        id: row.d_id,
+        restaurant_id: row.d_restaurant_id,
+        name: row.d_name,
+        veg_type: row.d_veg_type,
+        jain_friendly: row.d_jain_friendly,
+        spice_level: row.d_spice_level,
+        allergens: row.d_allergens,
+        price: row.d_price,
+        prep_minutes: row.d_prep_minutes,
+        rating: row.d_rating,
+      }),
+      restaurant: this.mapRestaurant({
+        id: row.r_id,
+        name: row.r_name,
+        city: row.r_city,
+        cuisine: row.r_cuisine,
+        description: row.r_description,
+        lat: row.r_lat,
+        lng: row.r_lng,
+        rating: row.r_rating,
+        open_hours: row.r_open_hours,
+        is_open: row.r_is_open,
+        price_band: row.r_price_band,
+      }),
+    };
+  }
+
+  async countRestaurants(): Promise<number> {
+    return (this.db.prepare('SELECT COUNT(*) AS c FROM restaurants').get() as { c: number }).c;
+  }
+
   async seedCatalog(restaurants: Restaurant[], dishes: Dish[]): Promise<void> {
-    const rCount = (this.db.prepare('SELECT COUNT(*) AS c FROM restaurants').get() as { c: number })
-      .c;
-    const dCount = (this.db.prepare('SELECT COUNT(*) AS c FROM dishes').get() as { c: number }).c;
-    if (rCount >= restaurants.length && dCount >= dishes.length) return;
+    const rCount = await this.countRestaurants();
+    if (rCount >= restaurants.length) return;
 
     const insR = this.db.prepare(
       `INSERT OR IGNORE INTO restaurants (id, name, city, cuisine, description, lat, lng, rating, open_hours, is_open, price_band)
@@ -2547,6 +2729,59 @@ class SqliteRepository implements Repository {
       dish_id: String(r.dish_id),
       quantity: Number(r.quantity),
       updated_at: String(r.updated_at),
+    }));
+  }
+
+  async getCartItemsJoined(userId: string): Promise<JoinedCartItem[]> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+          c.user_id AS c_user_id, c.dish_id AS c_dish_id, c.quantity AS c_quantity, c.updated_at AS c_updated_at,
+          d.id AS d_id, d.restaurant_id AS d_restaurant_id, d.name AS d_name,
+          d.veg_type AS d_veg_type, d.jain_friendly AS d_jain_friendly,
+          d.spice_level AS d_spice_level, d.allergens AS d_allergens,
+          d.price AS d_price, d.prep_minutes AS d_prep_minutes, d.rating AS d_rating,
+          r.id AS r_id, r.name AS r_name, r.city AS r_city, r.cuisine AS r_cuisine,
+          r.description AS r_description, r.lat AS r_lat, r.lng AS r_lng,
+          r.rating AS r_rating, r.open_hours AS r_open_hours, r.is_open AS r_is_open,
+          r.price_band AS r_price_band
+         FROM cart_items c
+         INNER JOIN dishes d ON d.id = c.dish_id
+         INNER JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE c.user_id = ?
+         ORDER BY c.dish_id ASC`
+      )
+      .all(userId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      user_id: String(row.c_user_id),
+      dish_id: String(row.c_dish_id),
+      quantity: Number(row.c_quantity),
+      updated_at: String(row.c_updated_at),
+      dish: this.mapDish({
+        id: row.d_id,
+        restaurant_id: row.d_restaurant_id,
+        name: row.d_name,
+        veg_type: row.d_veg_type,
+        jain_friendly: row.d_jain_friendly,
+        spice_level: row.d_spice_level,
+        allergens: row.d_allergens,
+        price: row.d_price,
+        prep_minutes: row.d_prep_minutes,
+        rating: row.d_rating,
+      }),
+      restaurant: this.mapRestaurant({
+        id: row.r_id,
+        name: row.r_name,
+        city: row.r_city,
+        cuisine: row.r_cuisine,
+        description: row.r_description,
+        lat: row.r_lat,
+        lng: row.r_lng,
+        rating: row.r_rating,
+        open_hours: row.r_open_hours,
+        is_open: row.r_is_open,
+        price_band: row.r_price_band,
+      }),
     }));
   }
 
@@ -3243,8 +3478,22 @@ class JsonFileRepository implements Repository {
     return this.store.dishes.find((d) => d.id.toUpperCase() === upper) ?? null;
   }
 
+  async getDishWithRestaurant(
+    id: string
+  ): Promise<{ dish: Dish; restaurant: Restaurant } | null> {
+    const dish = await this.getDishById(id);
+    if (!dish) return null;
+    const restaurant = this.store.restaurants.find((r) => r.id === dish.restaurant_id) ?? null;
+    if (!restaurant) return null;
+    return { dish, restaurant };
+  }
+
+  async countRestaurants(): Promise<number> {
+    return this.store.restaurants.length;
+  }
+
   async seedCatalog(restaurants: Restaurant[], dishes: Dish[]): Promise<void> {
-    if (this.store.restaurants.length >= restaurants.length && this.store.dishes.length >= dishes.length) {
+    if (this.store.restaurants.length >= restaurants.length) {
       return;
     }
     this.store.restaurants = restaurants;
@@ -3256,6 +3505,19 @@ class JsonFileRepository implements Repository {
     return this.store.cart_items
       .filter((c) => c.user_id === userId)
       .sort((a, b) => a.dish_id.localeCompare(b.dish_id));
+  }
+
+  async getCartItemsJoined(userId: string): Promise<JoinedCartItem[]> {
+    const rows = await this.getCartItems(userId);
+    const out: JoinedCartItem[] = [];
+    for (const row of rows) {
+      const dish = this.store.dishes.find((d) => d.id === row.dish_id);
+      if (!dish) continue;
+      const restaurant = this.store.restaurants.find((r) => r.id === dish.restaurant_id);
+      if (!restaurant) continue;
+      out.push({ ...row, dish, restaurant });
+    }
+    return out;
   }
 
   async upsertCartItem(userId: string, dishId: string, quantity: number, mode: 'add' | 'set'): Promise<void> {
@@ -3400,8 +3662,12 @@ async function createLocalFallbackRepository(): Promise<Repository> {
 }
 
 async function seedRepoDefaults(repo: Repository): Promise<void> {
-  const { restaurants, dishes } = loadDataset();
-  await repo.seedCatalog(restaurants, dishes);
+  // Fast-path: skip reading/parsing dataset/*.json entirely when catalog is already seeded
+  const existingRestCount = await repo.countRestaurants();
+  if (existingRestCount < 120) {
+    const { restaurants, dishes } = loadDataset();
+    await repo.seedCatalog(restaurants, dishes);
+  }
 
   // Seed demo account on startup if missing
   let demo = await repo.findUserByEmail('demo@twiggy.app');
